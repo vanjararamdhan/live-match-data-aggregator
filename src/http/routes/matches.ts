@@ -116,8 +116,8 @@ export const matchRoutes: FastifyPluginAsyncZod<MatchRoutesOptions> = async (
     async (request) => {
       const { limit, order, cursor } = request.query;
       const after = cursor ? decodeCursor(cursor) : null;
-      const { id } = await requireMatch(request.params.matchId);
-      const page = await matches.listCommentary(id, { limit, order, after });
+      const { id, primaryProvider } = await requireMatch(request.params.matchId);
+      const page = await matches.listCommentary(id, primaryProvider, { limit, order, after });
       return {
         data: page.items,
         meta: { limit, nextCursor: page.nextCursor ? encodeCursor(page.nextCursor) : null },

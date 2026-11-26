@@ -9,7 +9,7 @@ fact they already sent. This service stores the right state regardless, using a
 version rule per provider rather than arrival time.
 
 - **Design decisions and trade-offs:** [DESIGN.md](DESIGN.md)
-- **Node.js 24 · TypeScript · Fastify · PostgreSQL · Vitest · Docker**
+- **Node.js 22.12+ · TypeScript · Fastify · PostgreSQL · Vitest · Docker**
 
 ```
   Provider A (push)                         Provider B (poll)
@@ -90,8 +90,15 @@ curl -s localhost:3000/api/v1/matches/match-1001/score
 curl -s localhost:3000/api/v1/matches/match-1001/providers
 ```
 
-The mock poll provider steps through its timeline every 5 seconds — including a
-stale response and an HTTP 503 — or you can drive it yourself:
+Other push scenarios are available with `PUSH_SCENARIO=ordered docker compose run
+--rm provider-a` (`ordered`, `duplicate`, `out-of-order`, `delayed-snapshot`,
+`correction`, `full`). Each occupies its own sequence band, listed in ascending
+order above, so run them on a fresh database or in that order: a lower band sent
+after a higher one is correctly ignored as stale, which is the system working, not
+a broken mock.
+
+The mock poll provider serves a fixed sequence of frames — including a stale
+response and an HTTP 503. Drive it yourself for a reproducible run:
 
 ```bash
 curl -s localhost:4002/control/state       # where it is now
@@ -100,11 +107,16 @@ curl -sX POST localhost:4002/control/step/5  # jump to the error frame
 curl -sX POST localhost:4002/control/reset
 ```
 
+By default it also advances on its own every 5 seconds, so the stack shows an
+evolving match without any prodding. Set `MOCK_B_AUTO_ADVANCE_MS=0` to stop that
+and step through the frames by hand — the frame data itself is fixed either way.
+
 ---
 
 ## Running without Docker
 
-Requires Node.js 24+ and a PostgreSQL 16+ server.
+Requires Node.js 22.12 or newer and a PostgreSQL 16+ server. The Docker image and CI
+use Node.js 24.
 
 ```bash
 npm ci
@@ -132,14 +144,16 @@ Configuration is read from the environment and validated at start; the service
 refuses to start on a bad value. Every variable is documented in
 [`.env.example`](.env.example). The ones worth knowing:
 
-| Variable                                      | Default                         | Meaning                                 |
-| --------------------------------------------- | ------------------------------- | --------------------------------------- |
-| `DATABASE_URL`                                | —                               | PostgreSQL connection string (required) |
-| `PRIMARY_PROVIDER`                            | `provider-a`                    | Whose data the read API serves          |
-| `MATCH_ID`                                    | `match-1001`                    | The id clients use                      |
-| `PROVIDER_A_MATCH_ID` / `PROVIDER_B_MATCH_ID` | `a-match-1001` / `b-match-1001` | Provider ids mapped to it               |
-| `POLL_INTERVAL_MS`                            | `2000`                          | How often Provider B is polled          |
-| `POLL_ENABLED`                                | `true`                          | Set `false` to ingest push only         |
+| Variable                                      | Default                         | Meaning                                    |
+| --------------------------------------------- | ------------------------------- | ------------------------------------------ |
+| `DATABASE_URL`                                | —                               | PostgreSQL connection string (required)    |
+| `PRIMARY_PROVIDER`                            | `provider-a`                    | Whose data the read API serves             |
+| `MATCH_ID`                                    | `match-1001`                    | The id clients use                         |
+| `PROVIDER_A_MATCH_ID` / `PROVIDER_B_MATCH_ID` | `a-match-1001` / `b-match-1001` | Provider ids mapped to it                  |
+| `POLL_INTERVAL_MS`                            | `2000`                          | How often Provider B is polled             |
+| `POLL_ENABLED`                                | `true`                          | Set `false` to ingest push only            |
+| `DOCS_ENABLED`                                | `true`                          | Swagger UI at `/docs`; `false` disables it |
+| `TRUST_PROXY`                                 | `false`                         | Enable only behind a proxy you control     |
 
 ---
 
@@ -151,11 +165,16 @@ npm run test:unit         # unit tests only; no database needed
 npm run test:coverage     # with coverage thresholds
 ```
 
-Integration and end-to-end tests need PostgreSQL. With the stack already up:
+Integration and end-to-end tests need PostgreSQL. The main stack keeps it inside the
+Compose network, so bring it up with the development overlay, which publishes the port:
 
 ```bash
+docker compose -f compose.yaml -f compose.dev.yaml up -d --wait
 TEST_DATABASE_URL=postgres://aggregator:aggregator@localhost:5432/matches npm test
 ```
+
+With a PostgreSQL already listening on `localhost:5432`, `npm test` works with no
+variable set.
 
 Each test file creates and drops its own database, so runs never collide and
 nothing is left behind.
@@ -299,6 +318,8 @@ test/
   it would verify a provider signature.
 - **No cache layer.** Every read goes to PostgreSQL; see
   [DESIGN.md](DESIGN.md#caching) for when that stops being enough.
+- **The delivery ledger grows without bound.** `push_deliveries` keeps one row per
+  message with no retention policy; see [DESIGN.md](DESIGN.md#what-i-would-change-for-hundreds-of-matches).
 - **One sport, one match shape.** Scores are stored as the provider states them;
   nothing is derived from commentary.
 

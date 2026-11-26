@@ -65,9 +65,12 @@ Four properties come straight from the key design:
   and `over` / `ball` are descriptive integers with no constraint tying them to it.
   Nothing is computed from commentary.
 
-`ball_id` uses the `C` collation so ordering is byte-wise and identical in
-PostgreSQL and in Node — the application sorts a batch before writing it, and that
-order must match the database's.
+`ball_id` uses the `C` collation so ordering is byte-wise and stable rather than
+locale-dependent. The batch write orders by the same collation in SQL, which is
+what actually fixes the lock order; the application also sorts the batch, which
+keeps its own output deterministic. (The two orderings agree for ids like these,
+though not in general: JavaScript compares UTF-16 code units and `C` compares
+UTF-8 bytes, which differ for astral characters.)
 
 ## Idempotency
 
@@ -79,8 +82,9 @@ A concurrent retry is handled by the database, not by a check-then-act in Node: 
 transactions inserting the same key block on each other, and the loser sees the
 conflict. Exactly one caller is told `processed`; the others get `duplicate`.
 
-A reused `deliveryId` carrying _different_ content is rejected and logged as a
-warning. A delivery id identifies a message; if a provider reuses one for new data,
+A reused `deliveryId` carrying _different_ content is ignored and logged as a
+warning — the response is still `200 duplicate`, because that id was already
+accounted for. A delivery id identifies a message; if a provider reuses one for new data,
 that is a provider bug, and silently applying it would make the system's behaviour
 depend on arrival order.
 
@@ -245,6 +249,14 @@ places:
 4. **Partition storage by match**, and move commentary to an append-friendly store
    once it is the volume driver. Commentary is written once, corrected rarely and
    read constantly — one partition per match keeps each one small.
+
+**The delivery ledger needs a retention policy.** `push_deliveries` currently grows
+one row per message, forever. It is only consulted to recognise a retry, so rows
+older than the provider's retry window — hours, not days — carry no information.
+At scale I would partition it by day and drop old partitions, or prune on
+`received_at` with an index to support it. The rule to respect is that pruning is
+safe only beyond the retry horizon: prune inside it and a late retry would be
+applied a second time.
 
 What I would **not** change: the version rules. They are the correctness core, they
 are already per-provider and per-ball, and they hold identically whether one process

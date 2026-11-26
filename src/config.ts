@@ -17,6 +17,9 @@ const environmentSchema = z.object({
   PORT: integer(3000, 0, 65_535),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'silent']).default('info'),
   DOCS_ENABLED: flag('true'),
+  // Only enable behind a proxy you control: it makes the client IP, and so the
+  // rate-limit bucket, come from a header the client could otherwise forge.
+  TRUST_PROXY: flag('false'),
   RATE_LIMIT_PER_MINUTE: integer(600, 1, 1_000_000),
   MATCH_ID: z.string().min(1).max(200).default('match-1001'),
   MATCH_NAME: z.string().min(1).max(200).default('Demo T20 Match'),

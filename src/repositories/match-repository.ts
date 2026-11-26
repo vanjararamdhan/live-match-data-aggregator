@@ -124,18 +124,26 @@ export class MatchRepository {
     return rows[0] ? toMatch(rows[0]) : null;
   }
 
-  /** The primary provider's balls in sequence order, with keyset pagination. */
+  /**
+   * One provider's balls in sequence order, with keyset pagination.
+   *
+   * The provider is passed in rather than joined from `matches`, so it is a
+   * constant at plan time and `provider_commentary_order_idx` can be used as an
+   * index-only scan. Joining it instead forces a sequential scan and a sort of
+   * every ball in the match on each page.
+   */
   async listCommentary(
     matchId: string,
+    provider: ProviderId,
     options: { limit: number; order: 'asc' | 'desc'; after: CommentaryCursor | null },
   ): Promise<{ items: CommentaryEntry[]; nextCursor: CommentaryCursor | null }> {
     const direction = options.order === 'desc' ? 'DESC' : 'ASC';
     const comparison = options.order === 'desc' ? '<' : '>';
-    const parameters: unknown[] = [matchId, options.limit + 1];
+    const parameters: unknown[] = [matchId, provider, options.limit + 1];
     let afterClause = '';
     if (options.after) {
       parameters.push(options.after.sequence, options.after.ballId);
-      afterClause = `AND (c.sequence, c.ball_id) ${comparison} ($3::bigint, $4::text)`;
+      afterClause = `AND (c.sequence, c.ball_id) ${comparison} ($4::bigint, $5::text)`;
     }
     const { rows } = await this.pool.query<{
       ball_id: string;
@@ -150,11 +158,10 @@ export class MatchRepository {
     }>(
       `SELECT c.ball_id, c.sequence, c.revision, c.innings, c.over_number, c.ball_number,
               c.text, c.occurred_at, c.updated_at
-       FROM matches m
-       JOIN provider_commentary c ON c.match_id = m.id AND c.provider = m.primary_provider
-       WHERE m.id = $1 ${afterClause}
+       FROM provider_commentary c
+       WHERE c.match_id = $1 AND c.provider = $2 ${afterClause}
        ORDER BY c.sequence ${direction}, c.ball_id ${direction}
-       LIMIT $2`,
+       LIMIT $3`,
       parameters,
     );
     const items = rows.slice(0, options.limit).map((row) => ({

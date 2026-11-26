@@ -3,7 +3,7 @@ import { migrations } from './migrations.js';
 import { withTransaction } from './transaction.js';
 
 /** Arbitrary constant that identifies this application's migration lock. */
-const MIGRATION_LOCK_ID = 724_100_1;
+const MIGRATION_LOCK_ID = 7_241_001;
 
 /** Applies pending migrations atomically. Safe to run on every start. */
 export async function migrate(pool: pg.Pool): Promise<number[]> {

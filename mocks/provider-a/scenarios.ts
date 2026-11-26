@@ -54,27 +54,37 @@ function ball(sequence: number, number: number, text: string, revision = 1): Bal
 
 type Timeline = (providerMatchId: string) => Step[];
 
-function messages(match: string, prefix: string) {
+/**
+ * Each scenario gets its own sequence band, so running one after another against
+ * the same match still applies: a second scenario in a lower band would be
+ * correctly ignored as stale and look like a broken mock.
+ */
+function messages(match: string, prefix: string, band: number) {
   const id = (n: number) => `${prefix}-d${n}`;
+  const seq = (n: number) => band + n;
   return {
     first: event(match, id(1), 1, {
-      snapshot: score(40, 90, 2, '12.2'),
-      commentary: ball(40, 2, 'Pushed into the gap for two.'),
+      snapshot: score(seq(0), 90, 2, '12.2'),
+      commentary: ball(seq(0), 2, 'Pushed into the gap for two.'),
     }),
     second: event(match, id(2), 2, {
-      snapshot: score(41, 94, 2, '12.3'),
-      commentary: ball(41, 3, 'Cut hard past point for four.'),
+      snapshot: score(seq(1), 94, 2, '12.3'),
+      commentary: ball(seq(1), 3, 'Cut hard past point for four.'),
     }),
     third: event(match, id(3), 3, {
-      snapshot: score(42, 98, 2, '12.4'),
-      commentary: ball(42, 4, 'Full and straight, driven to long-on for four.'),
+      snapshot: score(seq(2), 98, 2, '12.4'),
+      commentary: ball(seq(2), 4, 'Full and straight, driven to long-on for four.'),
     }),
     fourth: event(match, id(4), 4, {
-      snapshot: score(43, 99, 2, '12.5'),
-      commentary: ball(43, 5, 'Worked to deep square for a single.'),
+      snapshot: score(seq(3), 99, 2, '12.5'),
+      commentary: ball(seq(3), 5, 'Worked to deep square for a single.'),
     }),
     correction: event(match, id(5), 5, {
-      commentary: ball(42, 4, 'Driven past long-on; the rope is reached for four.', 2),
+      commentary: ball(seq(2), 4, 'Driven past long-on; the rope is reached for four.', 2),
+    }),
+    scoreCorrection: event(match, id(6), 6, { snapshot: score(seq(3), 100, 2, '12.5', 2) }),
+    statusChange: event(match, id(7), 7, {
+      snapshot: score(seq(4), 100, 2, '12.5', 1, 'innings_break'),
     }),
   };
 }
@@ -82,12 +92,12 @@ function messages(match: string, prefix: string) {
 export const scenarios = {
   /** Every message arrives once, in order. */
   ordered: (match) => {
-    const m = messages(match, 'ordered');
+    const m = messages(match, 'ordered', 100);
     return [m.first, m.second, m.third, m.fourth].map((e) => ({ note: 'in order', event: e }));
   },
   /** One message is delivered twice. */
   duplicate: (match) => {
-    const m = messages(match, 'duplicate');
+    const m = messages(match, 'duplicate', 200);
     return [
       { note: 'first delivery', event: m.first },
       { note: 'next delivery', event: m.second },
@@ -96,25 +106,25 @@ export const scenarios = {
   },
   /** A higher commentary sequence arrives before a lower one. */
   'out-of-order': (match) => {
-    const m = messages(match, 'out-of-order');
+    const m = messages(match, 'out-of-order', 300);
     return [
       { note: 'in order', event: m.first },
       { note: 'in order', event: m.second },
-      { note: 'arrives early (sequence 43)', event: m.fourth },
-      { note: 'arrives late (sequence 42)', event: m.third },
+      { note: 'arrives early (sequence 303)', event: m.fourth },
+      { note: 'arrives late (sequence 302)', event: m.third },
     ];
   },
   /** An older snapshot is delivered after a newer one. */
   'delayed-snapshot': (match) => {
-    const m = messages(match, 'delayed-snapshot');
+    const m = messages(match, 'delayed-snapshot', 400);
     return [
-      { note: 'newer snapshot (43)', event: m.fourth },
-      { note: 'delayed older snapshot (41)', event: m.second },
+      { note: 'newer snapshot (403)', event: m.fourth },
+      { note: 'delayed older snapshot (401)', event: m.second },
     ];
   },
   /** An earlier ball is corrected. */
   correction: (match) => {
-    const m = messages(match, 'correction');
+    const m = messages(match, 'correction', 500);
     return [
       { note: 'original ball', event: m.third },
       { note: 'later ball', event: m.fourth },
@@ -123,24 +133,16 @@ export const scenarios = {
   },
   /** All of the above in one match, then a score correction and a status change. */
   full: (match) => {
-    const m = messages(match, 'full');
+    const m = messages(match, 'full', 600);
     return [
       { note: 'in order', event: m.first },
       { note: 'in order', event: m.second },
       { note: 'same deliveryId again', event: m.second },
-      { note: 'arrives early (sequence 43)', event: m.fourth },
-      { note: 'arrives late, older snapshot (42)', event: m.third },
+      { note: 'arrives early (sequence 603)', event: m.fourth },
+      { note: 'arrives late, older snapshot (602)', event: m.third },
       { note: 'commentary correction (revision 2)', event: m.correction },
-      {
-        note: 'score correction (43, revision 2)',
-        event: event(match, 'full-d6', 6, { snapshot: score(43, 100, 2, '12.5', 2) }),
-      },
-      {
-        note: 'status change only',
-        event: event(match, 'full-d7', 7, {
-          snapshot: score(44, 100, 2, '12.5', 1, 'innings_break'),
-        }),
-      },
+      { note: 'score correction (603, revision 2)', event: m.scoreCorrection },
+      { note: 'status change only', event: m.statusChange },
     ];
   },
 } satisfies Record<string, Timeline>;

@@ -5,7 +5,7 @@ import { createPool } from '../../src/db/pool.js';
 import { seedMatch, type MatchSeed } from '../../src/db/seed.js';
 
 export const ADMIN_URL =
-  process.env.TEST_DATABASE_URL ?? 'postgres://postgres@127.0.0.1:5433/postgres';
+  process.env.TEST_DATABASE_URL ?? 'postgres://postgres@127.0.0.1:5432/postgres';
 
 export const MATCH: MatchSeed = {
   id: 'match-1001',

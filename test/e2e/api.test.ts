@@ -142,6 +142,28 @@ describe('read API', () => {
     expect(asJson<{ data: unknown[] }>(response.payload).data).toEqual([]);
   });
 
+  // Lexical ballId order is the exact inverse of sequence order here, so this
+  // fails if the query ever orders by ball_id or by arrival instead.
+  it('orders commentary by sequence even when ballId order disagrees', async () => {
+    // "zz" comes first by sequence but last alphabetically, and "aa" the reverse.
+    await push({
+      deliveryId: 'd-z',
+      commentary: { ...commentary('inn1-12.1', 90, 1, 'first by sequence'), ballId: 'zz-early' },
+    });
+    await push({
+      deliveryId: 'd-a',
+      commentary: { ...commentary('inn1-12.1', 91, 1, 'second by sequence'), ballId: 'aa-late' },
+    });
+
+    const response = await app.inject({
+      method: 'GET',
+      url: `/api/v1/matches/${MATCH.id}/commentary`,
+    });
+    const items = asJson<{ data: { ballId: string; sequence: number }[] }>(response.payload).data;
+    expect(items.map((item) => item.ballId)).toEqual(['zz-early', 'aa-late']);
+    expect(items.map((item) => item.sequence)).toEqual([90, 91]);
+  });
+
   it('orders commentary by sequence, not arrival', async () => {
     await push({ deliveryId: 'd-4', commentary: commentary('inn1-12.6', 44, 1, 'late arrival') });
     await push({ deliveryId: 'd-3', commentary: commentary('inn1-12.5', 43, 1, 'earlier ball') });

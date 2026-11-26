@@ -11,7 +11,7 @@
   "scripts": {
     "dev": "tsx watch --env-file-if-exists=.env src/main.ts",
     "build": "tsc -p tsconfig.build.json",
-    "start": "node dist/src/main.js",
+    "start": "node --env-file-if-exists=.env dist/src/main.js",
     "mock:b": "tsx mocks/provider-b/main.ts",
     "mock:a": "tsx mocks/provider-a/main.ts",
     "typecheck": "tsc -p tsconfig.json",

@@ -34,7 +34,8 @@ beforeEach(() => database.reset());
 
 const currentScore = async () => (await matches.findById(MATCH.id))?.score ?? null;
 const balls = async () =>
-  (await matches.listCommentary(MATCH.id, { limit: 100, order: 'asc', after: null })).items;
+  (await matches.listCommentary(MATCH.id, 'provider-a', { limit: 100, order: 'asc', after: null }))
+    .items;
 
 describe('mock Provider A over real HTTP', () => {
   it('delivers the ordered scenario once each', async () => {
@@ -42,7 +43,7 @@ describe('mock Provider A over real HTTP', () => {
       url: webhookUrl,
     });
     expect(results.every((result) => result.status === 200)).toBe(true);
-    expect(await currentScore()).toMatchObject({ sequence: 43 });
+    expect(await currentScore()).toMatchObject({ sequence: 103 });
     expect(await balls()).toHaveLength(4);
   });
 
@@ -61,15 +62,15 @@ describe('mock Provider A over real HTTP', () => {
     await sendTimeline(scenarios['out-of-order'](MATCH.providerMatchIds['provider-a']), {
       url: webhookUrl,
     });
-    expect(await currentScore()).toMatchObject({ sequence: 43 });
-    expect((await balls()).map((item) => item.sequence)).toEqual([40, 41, 42, 43]);
+    expect(await currentScore()).toMatchObject({ sequence: 303 });
+    expect((await balls()).map((item) => item.sequence)).toEqual([300, 301, 302, 303]);
   });
 
   it('ignores a delayed older snapshot', async () => {
     await sendTimeline(scenarios['delayed-snapshot'](MATCH.providerMatchIds['provider-a']), {
       url: webhookUrl,
     });
-    expect(await currentScore()).toMatchObject({ sequence: 43, runs: 99 });
+    expect(await currentScore()).toMatchObject({ sequence: 403, runs: 99 });
   });
 
   it('applies a correction to an earlier ball', async () => {
@@ -252,9 +253,6 @@ describe('mock Provider B polling', () => {
   });
 
   it('reports polling health through the API', async () => {
-    const withHealth = await buildTestApp(database);
-    await withHealth.close();
-
     await poller.pollOnce();
     const response = await app.inject({
       method: 'GET',

@@ -112,9 +112,15 @@ export class ProviderBPoller {
 
   private schedule(delayMs: number): void {
     this.timer = setTimeout(() => {
-      this.inFlight = this.pollOnce().then(() => {
-        if (this.running) this.schedule(this.nextDelayMs());
-      });
+      // pollOnce never rejects, but an unhandled rejection here would end the
+      // process, so the whole cycle is guarded.
+      this.inFlight = this.pollOnce()
+        .then(() => {
+          if (this.running) this.schedule(this.nextDelayMs());
+        })
+        .catch((error: unknown) => {
+          this.options.logger.warn({ provider: 'provider-b', err: error }, 'poll cycle failed');
+        });
     }, delayMs);
   }
 

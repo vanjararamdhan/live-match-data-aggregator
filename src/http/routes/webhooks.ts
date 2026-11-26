@@ -23,6 +23,8 @@ export const webhookRoutes: FastifyPluginAsyncZod<{ ingestion: IngestionService 
           200: webhookResponseSchema,
           400: errorSchema,
           404: errorSchema,
+          413: errorSchema,
+          429: errorSchema,
           503: errorSchema,
         },
       },

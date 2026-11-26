@@ -24,7 +24,8 @@ beforeEach(async () => {
 
 const storedScore = async () => (await matches.findById(MATCH.id))?.score ?? null;
 const storedBalls = async () =>
-  (await matches.listCommentary(MATCH.id, { limit: 100, order: 'asc', after: null })).items;
+  (await matches.listCommentary(MATCH.id, 'provider-a', { limit: 100, order: 'asc', after: null }))
+    .items;
 
 describe('ordered ingestion', () => {
   it('applies snapshots and balls that arrive in order', async () => {
@@ -118,7 +119,6 @@ describe('snapshot and revision rules', () => {
     ['a greater sequence', snapshot(5, 1), true],
     ['a greater revision at the same sequence', snapshot(4, 2), true],
     ['the same tuple', snapshot(4, 1), false],
-    ['a lower revision at the same sequence', snapshot(4, 1), false],
     ['a lower sequence with a higher revision', snapshot(3, 9), false],
   ])('applies %s: %s', async (_name, incoming, expected) => {
     await ingestion.ingestPush(update({ snapshot: snapshot(4, 1, { runs: 10 }) }), delivery());
@@ -150,7 +150,7 @@ describe('commentary corrections', () => {
   });
 
   it.each([
-    ['an equal revision', 1],
+    ['an equal revision', 2],
     ['a lower revision', 1],
   ])('ignores %s', async (_name, revision) => {
     await ingestion.ingestPush(
@@ -289,8 +289,9 @@ describe('concurrency', () => {
   });
 });
 
+// A full process restart through the HTTP API is covered in test/e2e/server.test.ts.
 describe('durability', () => {
-  it('serves stored data after the process reconnects to the same database', async () => {
+  it('serves stored data after losing and remaking its connections', async () => {
     await ingestion.ingestPush(
       update({
         snapshot: snapshot(7, 1, { runs: 64, wickets: 3, overs: '9.2', status: 'innings_break' }),
@@ -307,7 +308,7 @@ describe('durability', () => {
     const match = await afterRestart.findById(MATCH.id);
     expect(match).toMatchObject({ status: 'innings_break' });
     expect(match?.score).toMatchObject({ sequence: 7, runs: 64, wickets: 3, overs: '9.2' });
-    const items = await afterRestart.listCommentary(MATCH.id, {
+    const items = await afterRestart.listCommentary(MATCH.id, 'provider-a', {
       limit: 10,
       order: 'asc',
       after: null,

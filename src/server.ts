@@ -58,10 +58,17 @@ export async function startServer(config: Config): Promise<RunningServer> {
       logger: { level: config.LOG_LEVEL },
       docsEnabled: config.DOCS_ENABLED,
       rateLimitPerMinute: config.RATE_LIMIT_PER_MINUTE,
+      trustProxy: config.TRUST_PROXY,
       pollerHealth: (providerMatchId) =>
         providerMatchId === config.PROVIDER_B_MATCH_ID ? (poller?.getHealth() ?? null) : null,
     });
-    const url = await app.listen({ host: config.HOST, port: config.PORT });
+    let url: string;
+    try {
+      url = await app.listen({ host: config.HOST, port: config.PORT });
+    } catch (error) {
+      await app.close();
+      throw error;
+    }
     poller?.start();
 
     return {

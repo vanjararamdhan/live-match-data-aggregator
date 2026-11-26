@@ -54,8 +54,9 @@ describe('pushEventSchema', () => {
     ).toBe(false);
   });
 
-  it('keeps overs as an opaque string', () => {
-    const parsed = pushEventSchema.parse({ ...base, snapshot: { ...snapshot, overs: '12.4' } });
-    expect(toSnapshot(parsed.snapshot!, parsed.occurredAt).overs).toBe('12.4');
+  // Values that any accidental numeric handling would change.
+  it.each(['012.40', '1e3', '18.2 (DLS)', '0.0'])('keeps overs %s byte for byte', (overs) => {
+    const parsed = pushEventSchema.parse({ ...base, snapshot: { ...snapshot, overs } });
+    expect(toSnapshot(parsed.snapshot!, parsed.occurredAt).overs).toBe(overs);
   });
 });

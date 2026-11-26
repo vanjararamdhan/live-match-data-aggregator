@@ -23,6 +23,7 @@ export interface AppOptions {
   logger?: FastifyServerOptions['logger'];
   docsEnabled?: boolean;
   rateLimitPerMinute?: number;
+  trustProxy?: boolean;
   pollerHealth?: MatchRoutesOptions['pollerHealth'];
 }
 
@@ -32,11 +33,19 @@ export async function buildApp({
   logger = false,
   docsEnabled = true,
   rateLimitPerMinute = 600,
+  trustProxy = false,
   pollerHealth = () => null,
 }: AppOptions) {
   const app = Fastify({
     logger,
-    genReqId: () => randomUUID(),
+    trustProxy,
+    // Continue an existing trace when a proxy supplies one, otherwise start one.
+    genReqId: (request) => {
+      const supplied = request.headers['x-request-id'];
+      return typeof supplied === 'string' && supplied.length > 0 && supplied.length <= 200
+        ? supplied
+        : randomUUID();
+    },
   }).withTypeProvider<ZodTypeProvider>();
 
   app.setValidatorCompiler(validatorCompiler);

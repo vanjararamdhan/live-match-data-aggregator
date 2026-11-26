@@ -10,6 +10,7 @@ import { createTestDatabase, type TestDatabase } from '../helpers/database.js';
 let database: TestDatabase;
 let mock: ReturnType<typeof createMockProviderB>;
 let server: RunningServer;
+let environment: NodeJS.ProcessEnv;
 
 const MATCH_ID = 'match-e2e';
 const PROVIDER_A_MATCH = 'a-match-e2e';
@@ -28,23 +29,22 @@ beforeAll(async () => {
   mock = createMockProviderB(PROVIDER_B_MATCH);
   await new Promise<void>((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
 
-  server = await startServer(
-    loadConfig({
-      DATABASE_URL: database.url,
-      HOST: '127.0.0.1',
-      PORT: '0',
-      LOG_LEVEL: 'silent',
-      DOCS_ENABLED: 'true',
-      MATCH_ID,
-      MATCH_NAME: 'End to end match',
-      PROVIDER_A_MATCH_ID: PROVIDER_A_MATCH,
-      PROVIDER_B_MATCH_ID: PROVIDER_B_MATCH,
-      PRIMARY_PROVIDER: 'provider-a',
-      POLL_ENABLED: 'true',
-      PROVIDER_B_BASE_URL: `http://127.0.0.1:${(mock.server.address() as AddressInfo).port}`,
-      POLL_INTERVAL_MS: '100',
-    }),
-  );
+  environment = {
+    DATABASE_URL: database.url,
+    HOST: '127.0.0.1',
+    PORT: '0',
+    LOG_LEVEL: 'silent',
+    DOCS_ENABLED: 'true',
+    MATCH_ID,
+    MATCH_NAME: 'End to end match',
+    PROVIDER_A_MATCH_ID: PROVIDER_A_MATCH,
+    PROVIDER_B_MATCH_ID: PROVIDER_B_MATCH,
+    PRIMARY_PROVIDER: 'provider-a',
+    POLL_ENABLED: 'true',
+    PROVIDER_B_BASE_URL: `http://127.0.0.1:${(mock.server.address() as AddressInfo).port}`,
+    POLL_INTERVAL_MS: '100',
+  };
+  server = await startServer(loadConfig(environment));
 });
 
 afterAll(async () => {
@@ -82,14 +82,14 @@ describe('a fully wired server', () => {
     expect(score.body.data).toMatchObject({
       status: 'innings_break',
       runs: 100,
-      source: { provider: 'provider-a', sequence: 44 },
+      source: { provider: 'provider-a', sequence: 604 },
     });
 
     const commentary = await get<{ data: { sequence: number; revision: number }[] }>(
       `/api/v1/matches/${MATCH_ID}/commentary`,
     );
-    expect(commentary.body.data.map((item) => item.sequence)).toEqual([40, 41, 42, 43]);
-    expect(commentary.body.data.find((item) => item.sequence === 42)?.revision).toBe(2);
+    expect(commentary.body.data.map((item) => item.sequence)).toEqual([600, 601, 602, 603]);
+    expect(commentary.body.data.find((item) => item.sequence === 602)?.revision).toBe(2);
   });
 
   it('polls Provider B in the background and records it', async () => {
@@ -109,6 +109,47 @@ describe('a fully wired server', () => {
     const { status, body } = await get<{ status: string }>('/health/ready');
     expect(status).toBe(200);
     expect(body.status).toBe('ok');
+  });
+});
+
+/**
+ * The assignment's restart requirement: a genuine stop and start of the whole
+ * process against the same database, read back through the HTTP API.
+ * This must run after the ingestion tests above, which provide the data.
+ */
+describe('restart against the same database', () => {
+  it('serves the same score, status and commentary after a full restart', async () => {
+    const before = await get<{ data: unknown }>(`/api/v1/matches/${MATCH_ID}/score`);
+    const commentaryBefore = await get<{ data: { ballId: string; revision: number }[] }>(
+      `/api/v1/matches/${MATCH_ID}/commentary`,
+    );
+    expect(commentaryBefore.body.data.length).toBeGreaterThan(0);
+
+    // Stop everything this process holds, then start it again from scratch.
+    await server.close();
+    server = await startServer(loadConfig(environment));
+
+    const after = await get<{ data: unknown }>(`/api/v1/matches/${MATCH_ID}/score`);
+    expect(after.status).toBe(200);
+    expect(after.body.data).toEqual(before.body.data);
+
+    const commentaryAfter = await get<{ data: { ballId: string; revision: number }[] }>(
+      `/api/v1/matches/${MATCH_ID}/commentary`,
+    );
+    expect(commentaryAfter.body.data).toEqual(commentaryBefore.body.data);
+  });
+
+  it('still recognises a delivery id processed before the restart', async () => {
+    const [first] = scenarios.full(PROVIDER_A_MATCH);
+    const response = await fetch(`${server.url}/api/v1/webhooks/provider-a`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(first!.event),
+    });
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { data: { status: string } };
+    expect(body.data.status).toBe('duplicate');
   });
 });
 
