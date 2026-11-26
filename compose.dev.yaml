@@ -1,0 +1,11 @@
+# Development overlay: docker compose -f compose.yaml -f compose.dev.yaml up
+# Publishes Postgres for a local client and turns on debug logging.
+services:
+  postgres:
+    ports:
+      - '${POSTGRES_PORT:-5432}:5432'
+
+  aggregator:
+    environment:
+      LOG_LEVEL: debug
+      DOCS_ENABLED: 'true'
