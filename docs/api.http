@@ -1,27 +1,10 @@
-<<<<<<< HEAD
 # Requests for the VS Code "REST Client" extension. Click "Send Request" above each one.
-=======
-# Requests for the VS Code REST Client extension (humao.rest-client).
-# Open this file and click "Send Request" above any block.
-#
-# The ingestion blocks below are written for a FIRST run. Sending them a second
-# time is correctly treated as duplicate delivery, so the stated expectations
-# ("expect 'applied'") only hold once. Recreate the stack, or bump the
-# deliveryId and sequence values, to run them again.
->>>>>>> 40a693553fd53ee4205afb273fdf799575d9f121
 
 @api = http://localhost:3000
 @mockB = http://localhost:4002
 
 ### List matches
-<<<<<<< HEAD
 GET {{api}}/matches
-=======
-GET {{host}}/api/v1/matches
-
-### List only live matches, reverse alphabetical by name
-GET {{host}}/api/v1/matches?status=live&sort=name&order=desc&limit=10
->>>>>>> 40a693553fd53ee4205afb273fdf799575d9f121
 
 ### One match
 GET {{api}}/matches/match-1001
