@@ -41,12 +41,42 @@ Notes:
 
 ## The two rules
 
+<<<<<<< HEAD
 In `services/ingest.ts`:
+=======
+`ball_id` uses the `C` collation so ordering is byte-wise and stable rather than
+locale-dependent. The batch write orders by the same collation in SQL, which is
+what actually fixes the lock order; the application also sorts the batch, which
+keeps its own output deterministic. (The two orderings agree for ids like these,
+though not in general: JavaScript compares UTF-16 code units and `C` compares
+UTF-8 bytes, which differ for astral characters.)
+>>>>>>> 40a693553fd53ee4205afb273fdf799575d9f121
 
 1. **Snapshot:** save it only if `(sequence, revision)` is strictly newer than the stored one for the same provider. `isNewer()` compares sequence first, then revision. `(4,1)` after `(4,1)` is ignored; `(4,2)` is a correction and is applied.
 2. **Ball:** insert it if we don't have that `ballId`. Replace it only if its `revision` is higher than the stored one. Equal or lower is ignored.
 
+<<<<<<< HEAD
 `occurredAt` and `asOf` are stored and returned, but never used to decide which data wins. A stale response can carry a recent timestamp (mock B step 3 does exactly that).
+=======
+**Push** is deduplicated by `(provider, deliveryId)`. The claim and the data commit
+in one transaction, so there is no window where a message counts as processed but
+its data is missing.
+
+A concurrent retry is handled by the database, not by a check-then-act in Node: two
+transactions inserting the same key block on each other, and the loser sees the
+conflict. Exactly one caller is told `processed`; the others get `duplicate`.
+
+A reused `deliveryId` carrying _different_ content is ignored and logged as a
+warning — the response is still `200 duplicate`, because that id was already
+accounted for. A delivery id identifies a message; if a provider reuses one for new data,
+that is a provider bug, and silently applying it would make the system's behaviour
+depend on arrival order.
+
+**Poll** needs no ledger. A poll response has no message id, and polling the same
+body twice is normal operation — the version rules alone make it a no-op. This is
+the main difference between the two paths, and the reason `ingestPoll` is a separate
+method rather than a push with a synthesised id.
+>>>>>>> 40a693553fd53ee4205afb273fdf799575d9f121
 
 ## Concurrency
 
@@ -113,11 +143,66 @@ The **commentary poll**. Provider B returns the full ball list every time, and e
 
 ## Hundreds of live matches and heavy reads
 
+<<<<<<< HEAD
 - **Reads:** cache each match's score and commentary response (Redis, or an in-process cache with a short TTL) and refresh it when a write changes that match. Put a CDN in front with a 1–2 second `max-age`. For live clients, push updates (SSE/WebSockets) instead of having thousands poll us. Use MySQL read replicas.
 - **Commentary polling:** use the provider's cursor (or ask for one) and fetch only new balls.
 - **Polling many matches:** one timer per match doesn't scale. Use a small worker pool fed by a schedule table, with each match claimed by one worker (`SELECT ... FOR UPDATE SKIP LOCKED` or a lease), so multiple instances don't poll the same match.
 - **Webhook load:** acknowledge fast by writing the raw event to a queue (or an inbox table), then apply it in workers. The per-match lock already makes that safe.
 - **Housekeeping:** expire old rows in `deliveries`, and partition or archive finished matches.
+=======
+The thing to avoid is caching at the HTTP edge with a TTL long enough to outlive a
+correction — a cached wrong score that cannot be invalidated is the failure mode
+that actually hurts.
+
+## The first bottleneck
+
+**Write contention on a single match row.** Every snapshot for a match updates the
+same row in `provider_scores`, so all of that match's writes serialise on one row
+lock. During a tense final over, with both providers pushing hard, this is where
+latency appears first — and it is per match, so it does not improve by adding CPU.
+
+It is not a problem at the scale this assignment specifies: one match, a handful of
+updates per second, each holding the lock for well under a millisecond.
+
+The signal to watch is lock wait time on `provider_scores`, not CPU or connections.
+The first fix is to serialise each match's ingestion through a queue partitioned by
+match id, so the database sees one writer per match and the lock is never contested.
+That also removes duplicate work between instances.
+
+The second bottleneck, further out, is read fan-out — but that is cache-shaped work,
+not database work.
+
+## What I would change for hundreds of matches
+
+For hundreds of concurrent matches and heavy read traffic, the shape changes in four
+places:
+
+1. **Separate ingestion from serving.** Webhooks write to a partitioned log (Kafka,
+   partitioned by match id) and return immediately; consumers apply the version
+   rules. Per-partition ordering means one consumer per match, so the row lock is
+   never contested, and a slow database stops rejecting provider deliveries.
+2. **Distribute polling.** Leader election or a partitioned work assignment, so each
+   match is polled by exactly one instance. Today every instance would poll every
+   match: correct, but N times the work and N times the provider's rate limit.
+3. **Cache the read path**, in the order above. Reads scale horizontally once they
+   are not hitting Postgres per request; a live match is a read-heavy workload with
+   a tiny working set, which is the ideal case for caching.
+4. **Partition storage by match**, and move commentary to an append-friendly store
+   once it is the volume driver. Commentary is written once, corrected rarely and
+   read constantly — one partition per match keeps each one small.
+
+**The delivery ledger needs a retention policy.** `push_deliveries` currently grows
+one row per message, forever. It is only consulted to recognise a retry, so rows
+older than the provider's retry window — hours, not days — carry no information.
+At scale I would partition it by day and drop old partitions, or prune on
+`received_at` with an index to support it. The rule to respect is that pruning is
+safe only beyond the retry horizon: prune inside it and a late retry would be
+applied a second time.
+
+What I would **not** change: the version rules. They are the correctness core, they
+are already per-provider and per-ball, and they hold identically whether one process
+or fifty are writing.
+>>>>>>> 40a693553fd53ee4205afb273fdf799575d9f121
 
 ## Limits
 

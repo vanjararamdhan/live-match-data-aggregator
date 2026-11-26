@@ -6,7 +6,12 @@ Ingests one live cricket match from two providers and serves it through one read
 - **Provider B** is polled over HTTP every 2 seconds.
 - Data is stored in **MySQL**, and the read API returns one score and one commentary list.
 
+<<<<<<< HEAD
 Both providers are mocked in this repo (`mocks/`), so nothing external is needed.
+=======
+- **Design decisions and trade-offs:** [DESIGN.md](DESIGN.md)
+- **Node.js 22.12+ · TypeScript · Fastify · PostgreSQL · Vitest · Docker**
+>>>>>>> 40a693553fd53ee4205afb273fdf799575d9f121
 
 Stack: Node.js, TypeScript, Express 5, MySQL 8 (`mysql2`, no ORM), Zod for payload validation, Vitest + Supertest for tests.
 
@@ -65,19 +70,44 @@ curl http://localhost:3000/matches/match-1001/score
 curl http://localhost:3000/matches/match-1001/commentary
 ```
 
+<<<<<<< HEAD
 This returns balls `b1, b2, b3, b4` in sequence order, with `b2` at revision 2 ("out, review stays out").
 
 To see provider B's data through the read API, start the aggregator with `PRIMARY_PROVIDER=provider-b`:
+=======
+Other push scenarios are available with `PUSH_SCENARIO=ordered docker compose run
+--rm provider-a` (`ordered`, `duplicate`, `out-of-order`, `delayed-snapshot`,
+`correction`, `full`). Each occupies its own sequence band, listed in ascending
+order above, so run them on a fresh database or in that order: a lower band sent
+after a higher one is correctly ignored as stale, which is the system working, not
+a broken mock.
+
+The mock poll provider serves a fixed sequence of frames — including a stale
+response and an HTTP 503. Drive it yourself for a reproducible run:
+>>>>>>> 40a693553fd53ee4205afb273fdf799575d9f121
 
 ```bash
 PRIMARY_PROVIDER=provider-b npm run dev
 ```
 
+<<<<<<< HEAD
 On Windows PowerShell: `$env:PRIMARY_PROVIDER="provider-b"; npm run dev`, or put it in a `.env` file (see `.env.example`).
+=======
+By default it also advances on its own every 5 seconds, so the stack shows an
+evolving match without any prodding. Set `MOCK_B_AUTO_ADVANCE_MS=0` to stop that
+and step through the frames by hand — the frame data itself is fixed either way.
+
+---
+>>>>>>> 40a693553fd53ee4205afb273fdf799575d9f121
 
 ### Push scenarios
 
+<<<<<<< HEAD
 `npm run mock:a` sends the `full` scenario. Others can be picked by name:
+=======
+Requires Node.js 22.12 or newer and a PostgreSQL 16+ server. The Docker image and CI
+use Node.js 24.
+>>>>>>> 40a693553fd53ee4205afb273fdf799575d9f121
 
 ```bash
 npm run mock:a -- --scenario=ordered
@@ -92,7 +122,20 @@ The deliveryIds are fixed, so running a scenario a second time gets `"duplicate"
 
 ### Provider B timeline
 
+<<<<<<< HEAD
 Mock B steps through a fixed timeline in [mocks/provider-b/app.ts](mocks/provider-b/app.ts):
+=======
+| Variable                                      | Default                         | Meaning                                    |
+| --------------------------------------------- | ------------------------------- | ------------------------------------------ |
+| `DATABASE_URL`                                | —                               | PostgreSQL connection string (required)    |
+| `PRIMARY_PROVIDER`                            | `provider-a`                    | Whose data the read API serves             |
+| `MATCH_ID`                                    | `match-1001`                    | The id clients use                         |
+| `PROVIDER_A_MATCH_ID` / `PROVIDER_B_MATCH_ID` | `a-match-1001` / `b-match-1001` | Provider ids mapped to it                  |
+| `POLL_INTERVAL_MS`                            | `2000`                          | How often Provider B is polled             |
+| `POLL_ENABLED`                                | `true`                          | Set `false` to ingest push only            |
+| `DOCS_ENABLED`                                | `true`                          | Swagger UI at `/docs`; `false` disables it |
+| `TRUST_PROXY`                                 | `false`                         | Enable only behind a proxy you control     |
+>>>>>>> 40a693553fd53ee4205afb273fdf799575d9f121
 
 | Step | What it returns                                          |
 | ---- | -------------------------------------------------------- |
@@ -114,6 +157,42 @@ curl -X POST http://localhost:4002/control/step/4 # jump to the 503 step
 curl -X POST http://localhost:4002/control/reset
 ```
 
+<<<<<<< HEAD
+=======
+Integration and end-to-end tests need PostgreSQL. The main stack keeps it inside the
+Compose network, so bring it up with the development overlay, which publishes the port:
+
+```bash
+docker compose -f compose.yaml -f compose.dev.yaml up -d --wait
+TEST_DATABASE_URL=postgres://aggregator:aggregator@localhost:5432/matches npm test
+```
+
+With a PostgreSQL already listening on `localhost:5432`, `npm test` works with no
+variable set.
+
+Each test file creates and drops its own database, so runs never collide and
+nothing is left behind.
+
+**The assignment's required scenarios, and where each is covered**
+
+| Scenario                                                            | Test                                                                   |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| Ordered ingestion                                                   | `integration/ingestion.test.ts` → "ordered ingestion"                  |
+| Duplicate push delivery                                             | → "duplicate push delivery" (same payload, reused id, and a true race) |
+| Older snapshot after a newer one, late ball still in sequence order | → "snapshot and revision rules"                                        |
+| Commentary correction                                               | → "commentary corrections"                                             |
+| Repeated identical polls                                            | → "polling"                                                            |
+| Stale poll                                                          | → "polling" (old tuple, recent timestamp)                              |
+| Provider error leaves the last good state                           | `e2e/providers.test.ts` → "leaves the last good state in place"        |
+| Restart against the same database                                   | `integration/ingestion.test.ts` → "durability"                         |
+
+Beyond those: concurrent writes, corrections racing each other, an unreachable
+provider, a response for the wrong match, malformed payloads, pagination,
+unknown match ids, and determinism (the same scenario twice gives the same state).
+
+---
+
+>>>>>>> 40a693553fd53ee4205afb273fdf799575d9f121
 ## API
 
 | Method | Path                      | Description                                              |
@@ -222,3 +301,50 @@ mocks/
   provider-b/          express server with a fixed timeline
 test/
 ```
+<<<<<<< HEAD
+=======
+
+### How a message becomes a response
+
+1. **Validate.** The payload is parsed by a Zod schema; anything malformed is a
+   `400` and never reaches the database.
+2. **Resolve.** The provider's match id is mapped to the client-facing match id.
+3. **Claim** (push only). The `(provider, deliveryId)` row is inserted. If it was
+   already there, the message is a duplicate and nothing else runs.
+4. **Apply.** Conditional upserts store the snapshot only if its
+   `(sequence, revision)` is strictly newer, and each ball only if its revision is
+   higher. All of it commits in one transaction.
+5. **Read.** The API serves the stored rows of the configured primary provider,
+   ordered by commentary sequence.
+
+---
+
+## Known limitations
+
+- **One primary provider, chosen by configuration.** There is no automatic failover:
+  during a Provider A outage, clients keep seeing the last good Provider A state.
+  The alternative is discussed in [DESIGN.md](DESIGN.md#provider-precedence).
+- **Polling is single-instance.** Two aggregator instances would both poll and both
+  write. The writes stay correct — the version rules make them idempotent — but the
+  work is duplicated. Leader election or a queue is the fix.
+- **No authentication.** The webhook accepts any well-formed payload. In production
+  it would verify a provider signature.
+- **No cache layer.** Every read goes to PostgreSQL; see
+  [DESIGN.md](DESIGN.md#caching) for when that stops being enough.
+- **The delivery ledger grows without bound.** `push_deliveries` keeps one row per
+  message with no retention policy; see [DESIGN.md](DESIGN.md#what-i-would-change-for-hundreds-of-matches).
+- **One sport, one match shape.** Scores are stored as the provider states them;
+  nothing is derived from commentary.
+
+## Roadmap
+
+1. Verify webhook signatures and add per-provider rate limits.
+2. Leader election for the poller, so several instances can run safely.
+3. A short-lived read cache invalidated on write, once read traffic warrants it.
+4. Automatic failover between providers, with the staleness rule in DESIGN.md.
+5. Metrics and tracing: ingestion lag, stale-snapshot rate, poll failure rate.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+>>>>>>> 40a693553fd53ee4205afb273fdf799575d9f121
