@@ -11,6 +11,34 @@ version rule per provider rather than arrival time.
 - **Design decisions and trade-offs:** [DESIGN.md](DESIGN.md)
 - **Node.js 24 · TypeScript · Fastify · PostgreSQL · Vitest · Docker**
 
+```
+  Provider A (push)                         Provider B (poll)
+  POST /webhooks/provider-a                 GET /provider/matches/:id/score
+         │                                  GET /provider/matches/:id/commentary
+         │                                            ▲
+         ▼                                            │ every POLL_INTERVAL_MS
+  ┌─────────────┐                           ┌─────────┴────────┐
+  │  Validate   │                           │   Poller         │
+  │  + claim    │  deliveryId ledger        │   (backoff on    │
+  │  delivery   │                           │    failure)      │
+  └──────┬──────┘                           └─────────┬────────┘
+         └──────────────┬─────────────────────────────┘
+                        ▼
+              ┌───────────────────┐   One write path. Snapshots apply only
+              │ IngestionService  │   if (sequence, revision) is strictly
+              └─────────┬─────────┘   newer for that same provider; a ball
+                        ▼             is replaced only on a higher revision.
+              ┌───────────────────┐
+              │    PostgreSQL     │   One row per (match, provider) score,
+              │  conditional      │   one row per (match, provider, ballId).
+              │  upserts          │
+              └─────────┬─────────┘
+                        ▼
+              ┌───────────────────┐   Serves the configured primary provider,
+              │    Read API       │   commentary ordered by sequence.
+              └───────────────────┘
+```
+
 ---
 
 ## Quick start
