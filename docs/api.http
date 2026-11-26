@@ -1,191 +1,66 @@
-# Requests for the VS Code REST Client extension (humao.rest-client).
-# Open this file and click "Send Request" above any block.
+# Requests for the VS Code "REST Client" extension. Click "Send Request" above each one.
 
-@host = http://localhost:3000
-@matchId = match-1001
-@providerAMatchId = a-match-1001
-
-### Liveness
-GET {{host}}/health/live
-
-### Readiness (checks the database)
-GET {{host}}/health/ready
+@api = http://localhost:3000
+@mockB = http://localhost:4002
 
 ### List matches
-GET {{host}}/api/v1/matches
-
-### List only live matches, newest name first
-GET {{host}}/api/v1/matches?status=live&sort=name&order=desc&limit=10
+GET {{api}}/matches
 
 ### One match
-GET {{host}}/api/v1/matches/{{matchId}}
+GET {{api}}/matches/match-1001
 
-### Current score
-GET {{host}}/api/v1/matches/{{matchId}}/score
+### Score
+GET {{api}}/matches/match-1001/score
 
-### Commentary, in sequence order
-GET {{host}}/api/v1/matches/{{matchId}}/commentary?limit=50
+### Commentary
+GET {{api}}/matches/match-1001/commentary
 
-### Commentary, newest first
-GET {{host}}/api/v1/matches/{{matchId}}/commentary?order=desc&limit=5
+### Unknown match -> 404
+GET {{api}}/matches/does-not-exist
 
-### What each provider has sent, and how polling is going
-GET {{host}}/api/v1/matches/{{matchId}}/providers
-
-### Unknown match: expect 404 MATCH_NOT_FOUND
-GET {{host}}/api/v1/matches/does-not-exist/score
-
-###############################################################################
-# Ingestion
-###############################################################################
-
-### A snapshot and a ball together
-POST {{host}}/api/v1/webhooks/provider-a
+### Push an event (send it twice to see "duplicate")
+POST {{api}}/webhooks/provider-a
 Content-Type: application/json
 
 {
   "provider": "provider-a",
   "deliveryId": "manual-1",
   "occurredAt": "2026-10-22T14:03:11.000Z",
-  "providerMatchId": "{{providerAMatchId}}",
+  "providerMatchId": "a-match-1001",
   "snapshot": {
-    "sequence": 90,
+    "sequence": 42,
     "revision": 1,
     "status": "live",
     "innings": 1,
-    "runs": 150,
-    "wickets": 3,
-    "overs": "18.2"
+    "runs": 98,
+    "wickets": 2,
+    "overs": "12.4"
   },
   "commentary": {
-    "ballId": "inn1-18.2",
-    "sequence": 90,
+    "ballId": "inn1-12.4",
+    "sequence": 42,
     "revision": 1,
     "innings": 1,
-    "over": 18,
-    "ball": 2,
-    "text": "Slower ball, mistimed to mid-off."
+    "over": 12,
+    "ball": 4,
+    "text": "Full and straight, driven to long-on for four."
   }
 }
 
-### The same deliveryId again: expect status "duplicate", nothing changes
-POST {{host}}/api/v1/webhooks/provider-a
+### Invalid event -> 400
+POST {{api}}/webhooks/provider-a
 Content-Type: application/json
 
-{
-  "provider": "provider-a",
-  "deliveryId": "manual-1",
-  "occurredAt": "2026-10-22T14:03:11.000Z",
-  "providerMatchId": "{{providerAMatchId}}",
-  "snapshot": {
-    "sequence": 90,
-    "revision": 1,
-    "status": "live",
-    "innings": 1,
-    "runs": 150,
-    "wickets": 3,
-    "overs": "18.2"
-  }
-}
+{ "provider": "provider-a", "deliveryId": "bad-1" }
 
-### An older snapshot arriving late: expect score "stale", the ball still stored
-POST {{host}}/api/v1/webhooks/provider-a
-Content-Type: application/json
+### Mock B: current timeline step
+GET {{mockB}}/control
 
-{
-  "provider": "provider-a",
-  "deliveryId": "manual-2",
-  "occurredAt": "2026-10-22T14:03:05.000Z",
-  "providerMatchId": "{{providerAMatchId}}",
-  "snapshot": {
-    "sequence": 89,
-    "revision": 1,
-    "status": "live",
-    "innings": 1,
-    "runs": 146,
-    "wickets": 3,
-    "overs": "18.1"
-  },
-  "commentary": {
-    "ballId": "inn1-18.1",
-    "sequence": 89,
-    "revision": 1,
-    "innings": 1,
-    "over": 18,
-    "ball": 1,
-    "text": "Driven to deep cover for one."
-  }
-}
+### Mock B: next step
+POST {{mockB}}/control/next
 
-### A commentary correction: expect the text of inn1-18.2 to be replaced
-POST {{host}}/api/v1/webhooks/provider-a
-Content-Type: application/json
+### Mock B: jump to the 503 step
+POST {{mockB}}/control/step/4
 
-{
-  "provider": "provider-a",
-  "deliveryId": "manual-3",
-  "occurredAt": "2026-10-22T14:03:30.000Z",
-  "providerMatchId": "{{providerAMatchId}}",
-  "commentary": {
-    "ballId": "inn1-18.2",
-    "sequence": 90,
-    "revision": 2,
-    "innings": 1,
-    "over": 18,
-    "ball": 2,
-    "text": "Slower ball, mistimed to mid-off; taken low, and given out."
-  }
-}
-
-### A genuine score correction: same sequence, higher revision, expect "applied"
-POST {{host}}/api/v1/webhooks/provider-a
-Content-Type: application/json
-
-{
-  "provider": "provider-a",
-  "deliveryId": "manual-4",
-  "occurredAt": "2026-10-22T14:03:35.000Z",
-  "providerMatchId": "{{providerAMatchId}}",
-  "snapshot": {
-    "sequence": 90,
-    "revision": 2,
-    "status": "live",
-    "innings": 1,
-    "runs": 150,
-    "wickets": 4,
-    "overs": "18.2"
-  }
-}
-
-### Malformed payload: expect 400 VALIDATION_ERROR
-POST {{host}}/api/v1/webhooks/provider-a
-Content-Type: application/json
-
-{
-  "provider": "provider-a",
-  "deliveryId": "manual-bad",
-  "occurredAt": "2026-10-22T14:03:11.000Z",
-  "providerMatchId": "{{providerAMatchId}}"
-}
-
-###############################################################################
-# Mock Provider B (port 4002)
-###############################################################################
-
-### What the mock serves right now
-GET http://localhost:4002/provider/matches/b-match-1001/score
-
-### Its commentary list
-GET http://localhost:4002/provider/matches/b-match-1001/commentary
-
-### Which frame it is on
-GET http://localhost:4002/control/state
-
-### Advance one frame
-POST http://localhost:4002/control/next
-
-### Jump to the error frame (HTTP 503)
-POST http://localhost:4002/control/step/5
-
-### Back to the start
-POST http://localhost:4002/control/reset
+### Mock B: raw score response
+GET {{mockB}}/provider/matches/b-match-1001/score

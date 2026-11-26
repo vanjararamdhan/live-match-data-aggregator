@@ -1,315 +1,224 @@
 # Live Match Data Aggregator
 
-Ingests one live cricket match from two providers — a **push** provider that sends
-webhooks and a **poll** provider that exposes HTTP endpoints — and serves one
-consistent read API.
+Ingests one live cricket match from two providers and serves it through one read API.
 
-Providers retry, delay, repeat and reorder their deliveries, and sometimes correct a
-fact they already sent. This service stores the right state regardless, using a
-version rule per provider rather than arrival time.
+- **Provider A** pushes events to a webhook.
+- **Provider B** is polled over HTTP every 2 seconds.
+- Data is stored in **MySQL**, and the read API returns one score and one commentary list.
 
-- **Design decisions and trade-offs:** [DESIGN.md](DESIGN.md)
-- **Node.js 24 · TypeScript · Fastify · PostgreSQL · Vitest · Docker**
+Both providers are mocked in this repo (`mocks/`), so nothing external is needed.
 
-```
-  Provider A (push)                         Provider B (poll)
-  POST /webhooks/provider-a                 GET /provider/matches/:id/score
-         │                                  GET /provider/matches/:id/commentary
-         │                                            ▲
-         ▼                                            │ every POLL_INTERVAL_MS
-  ┌─────────────┐                           ┌─────────┴────────┐
-  │  Validate   │                           │   Poller         │
-  │  + claim    │  deliveryId ledger        │   (backoff on    │
-  │  delivery   │                           │    failure)      │
-  └──────┬──────┘                           └─────────┬────────┘
-         └──────────────┬─────────────────────────────┘
-                        ▼
-              ┌───────────────────┐   One write path. Snapshots apply only
-              │ IngestionService  │   if (sequence, revision) is strictly
-              └─────────┬─────────┘   newer for that same provider; a ball
-                        ▼             is replaced only on a higher revision.
-              ┌───────────────────┐
-              │    PostgreSQL     │   One row per (match, provider) score,
-              │  conditional      │   one row per (match, provider, ballId).
-              │  upserts          │
-              └─────────┬─────────┘
-                        ▼
-              ┌───────────────────┐   Serves the configured primary provider,
-              │    Read API       │   commentary ordered by sequence.
-              └───────────────────┘
-```
+Stack: Node.js, TypeScript, Express 5, MySQL 8 (`mysql2`, no ORM), Zod for payload validation, Vitest + Supertest for tests.
 
----
+Design decisions and trade-offs are in [DESIGN.md](DESIGN.md).
 
-## Quick start
+## Requirements
 
-Requires Docker with the Compose plugin. Nothing else.
+- Node.js 20 or newer
+- Docker (only to run MySQL). A local MySQL 8 works too, see [Without Docker](#without-docker).
+
+## Run it
 
 ```bash
-git clone https://github.com/vanjararamdhan/live-match-data-aggregator.git
-cd live-match-data-aggregator
-
-# 1. Start Postgres, the aggregator and the mock poll provider.
-docker compose up --build -d --wait
-
-# 2. Send the scripted push timeline (duplicates, reordering, a correction).
-docker compose run --rm provider-a
-
-# 3. Read the result.
-curl -s localhost:3000/api/v1/matches/match-1001/score
-curl -s localhost:3000/api/v1/matches/match-1001/commentary
+npm install
+npm run db:up          # starts MySQL in Docker and waits until it's ready
 ```
 
-The schema is created and the demo match is seeded on start, so there is no
-migration step to run. Interactive API docs: <http://localhost:3000/docs>.
-
-Stop everything, keeping the stored match:
+Then start each part in its own terminal:
 
 ```bash
-docker compose down
+# 1. Provider B mock on :4002. Moves to the next step of its timeline every 5s.
+npm run mock:b
+
+# 2. The aggregator on :3000. Creates the tables on start and begins polling provider B.
+npm run dev
+
+# 3. Provider A mock. Sends one scenario of webhook events, then exits.
+npm run mock:a
 ```
 
-Stop and delete the database volume as well:
+Order doesn't matter much. If the aggregator starts before mock B, it logs poll errors and keeps retrying.
+
+### Try the default match
+
+By default the read API shows **provider A** (see [Provider precedence](DESIGN.md#provider-precedence)). After `npm run mock:a` finishes:
 
 ```bash
-docker compose down -v
+curl http://localhost:3000/matches/match-1001/score
 ```
 
-### Verifying the behaviour by hand
+```json
+{
+  "matchId": "match-1001",
+  "status": "innings_break",
+  "innings": 1,
+  "runs": 11,
+  "wickets": 1,
+  "overs": "1.1",
+  "provider": "provider-a",
+  "providerTime": "2026-10-22T14:01:00.000Z",
+  "updatedAt": "..."
+}
+```
 
 ```bash
-# Replay the exact same push messages. Nothing changes: they are duplicates.
-docker compose run --rm provider-a
-curl -s localhost:3000/api/v1/matches/match-1001/score
-
-# Restart the service. The stored match is still there.
-docker compose restart aggregator
-curl -s localhost:3000/api/v1/matches/match-1001/score
-
-# Watch what each provider has sent, side by side.
-curl -s localhost:3000/api/v1/matches/match-1001/providers
+curl http://localhost:3000/matches/match-1001/commentary
 ```
 
-The mock poll provider steps through its timeline every 5 seconds — including a
-stale response and an HTTP 503 — or you can drive it yourself:
+This returns balls `b1, b2, b3, b4` in sequence order, with `b2` at revision 2 ("out, review stays out").
+
+To see provider B's data through the read API, start the aggregator with `PRIMARY_PROVIDER=provider-b`:
 
 ```bash
-curl -s localhost:4002/control/state       # where it is now
-curl -sX POST localhost:4002/control/next  # advance one frame
-curl -sX POST localhost:4002/control/step/5  # jump to the error frame
-curl -sX POST localhost:4002/control/reset
+PRIMARY_PROVIDER=provider-b npm run dev
 ```
 
----
+On Windows PowerShell: `$env:PRIMARY_PROVIDER="provider-b"; npm run dev`, or put it in a `.env` file (see `.env.example`).
 
-## Running without Docker
+### Push scenarios
 
-Requires Node.js 24+ and a PostgreSQL 16+ server.
+`npm run mock:a` sends the `full` scenario. Others can be picked by name:
 
 ```bash
-npm ci
-cp .env.example .env            # then set DATABASE_URL
-createdb matches                # or any empty database
-
-npm run mock:b &                # terminal 1: mock poll provider on :4002
-npm run dev                     # terminal 2: the aggregator on :3000
-npm run mock:a                  # terminal 3: send the push timeline
+npm run mock:a -- --scenario=ordered
+npm run mock:a -- --scenario=duplicate        # d2 sent twice
+npm run mock:a -- --scenario=out-of-order     # b4 before b3, older snapshot arrives late
+npm run mock:a -- --scenario=correction       # b2 corrected to revision 2
+npm run mock:a -- --scenario=worked-example   # the six steps from the assignment
+npm run mock:a -- --url=http://localhost:3000/webhooks/provider-a --delay=200
 ```
 
-| Script                            | What it does                                     |
-| --------------------------------- | ------------------------------------------------ |
-| `npm run dev`                     | Start the aggregator with reload on change       |
-| `npm run build` / `npm start`     | Compile to `dist/`, then run the compiled output |
-| `npm run mock:a`                  | Send a push scenario (`-- --scenario=ordered`)   |
-| `npm run mock:b`                  | Serve the mock poll provider                     |
-| `npm test`                        | Run every test                                   |
-| `npm run test:coverage`           | Run tests with a coverage report                 |
-| `npm run lint` / `npm run format` | ESLint / Prettier                                |
-| `npm run typecheck`               | Type-check without emitting                      |
-| `npm run verify`                  | Everything CI runs, in one command               |
+The deliveryIds are fixed, so running a scenario a second time gets `"duplicate"` for every event. To start over, run `npm run db:down -- -v && npm run db:up`.
 
-Configuration is read from the environment and validated at start; the service
-refuses to start on a bad value. Every variable is documented in
-[`.env.example`](.env.example). The ones worth knowing:
+### Provider B timeline
 
-| Variable                                      | Default                         | Meaning                                 |
-| --------------------------------------------- | ------------------------------- | --------------------------------------- |
-| `DATABASE_URL`                                | —                               | PostgreSQL connection string (required) |
-| `PRIMARY_PROVIDER`                            | `provider-a`                    | Whose data the read API serves          |
-| `MATCH_ID`                                    | `match-1001`                    | The id clients use                      |
-| `PROVIDER_A_MATCH_ID` / `PROVIDER_B_MATCH_ID` | `a-match-1001` / `b-match-1001` | Provider ids mapped to it               |
-| `POLL_INTERVAL_MS`                            | `2000`                          | How often Provider B is polled          |
-| `POLL_ENABLED`                                | `true`                          | Set `false` to ingest push only         |
+Mock B steps through a fixed timeline in [mocks/provider-b/app.ts](mocks/provider-b/app.ts):
 
----
+| Step | What it returns                                          |
+| ---- | -------------------------------------------------------- |
+| 0    | first score and ball                                     |
+| 1    | the same response again                                  |
+| 2    | newer score and a new ball                               |
+| 3    | stale: older snapshot `(10,1)` with a more recent `asOf` |
+| 4    | HTTP 503                                                 |
+| 5    | recovered, newer score, new ball                         |
+| 6    | correction of ball `inn1-0.2` (revision 2)               |
+| 7    | innings break                                            |
 
-## Tests
+Set `MOCK_B_STEP_MS=0` to stop the automatic stepping, then control it by hand:
 
 ```bash
-npm test                  # all tests
-npm run test:unit         # unit tests only; no database needed
-npm run test:coverage     # with coverage thresholds
+curl http://localhost:4002/control                # current step
+curl -X POST http://localhost:4002/control/next
+curl -X POST http://localhost:4002/control/step/4 # jump to the 503 step
+curl -X POST http://localhost:4002/control/reset
 ```
-
-Integration and end-to-end tests need PostgreSQL. With the stack already up:
-
-```bash
-TEST_DATABASE_URL=postgres://aggregator:aggregator@localhost:5432/matches npm test
-```
-
-Each test file creates and drops its own database, so runs never collide and
-nothing is left behind.
-
-**The assignment's required scenarios, and where each is covered**
-
-| Scenario                                                            | Test                                                                   |
-| ------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| Ordered ingestion                                                   | `integration/ingestion.test.ts` → "ordered ingestion"                  |
-| Duplicate push delivery                                             | → "duplicate push delivery" (same payload, reused id, and a true race) |
-| Older snapshot after a newer one, late ball still in sequence order | → "snapshot and revision rules"                                        |
-| Commentary correction                                               | → "commentary corrections"                                             |
-| Repeated identical polls                                            | → "polling"                                                            |
-| Stale poll                                                          | → "polling" (old tuple, recent timestamp)                              |
-| Provider error leaves the last good state                           | `e2e/providers.test.ts` → "leaves the last good state in place"        |
-| Restart against the same database                                   | `integration/ingestion.test.ts` → "durability"                         |
-
-Beyond those: concurrent writes, corrections racing each other, an unreachable
-provider, a response for the wrong match, malformed payloads, pagination,
-unknown match ids, and determinism (the same scenario twice gives the same state).
-
----
 
 ## API
 
-Base path `/api/v1`. Every response is `{ "data": ... }`, and every error is
-`{ "error": { "code", "message", "requestId" } }`.
+| Method | Path                      | Description                                              |
+| ------ | ------------------------- | -------------------------------------------------------- |
+| GET    | `/matches`                | All matches with status and score summary                |
+| GET    | `/matches/:id`            | One match with status and score                          |
+| GET    | `/matches/:id/score`      | Status, innings, runs, wickets, overs                    |
+| GET    | `/matches/:id/commentary` | One entry per ball, newest revision, ordered by sequence |
+| POST   | `/webhooks/provider-a`    | Provider A webhook                                       |
+| GET    | `/health`                 | Liveness check                                           |
 
-### Reads
-
-```bash
-# All matches, with a summary score.
-curl -s localhost:3000/api/v1/matches
-
-# One match.
-curl -s localhost:3000/api/v1/matches/match-1001
-
-# Current status and score.
-curl -s localhost:3000/api/v1/matches/match-1001/score
-
-# Ball-by-ball commentary, in commentary sequence order.
-curl -s 'localhost:3000/api/v1/matches/match-1001/commentary?limit=50'
-
-# What each provider has sent, and how polling is going.
-curl -s localhost:3000/api/v1/matches/match-1001/providers
-```
-
-`GET /matches` takes `status`, `sort`, `order`, `limit` and `offset`.
-`GET /matches/:id/commentary` takes `limit`, `order` and `cursor`; when more rows
-remain, `meta.nextCursor` holds the cursor for the next page.
-
-An unknown match id returns `404 MATCH_NOT_FOUND`. Commentary is an empty list
-before any ball is stored. Score fields are `null` until the primary provider
-sends its first snapshot — the match is then reported as `scheduled`.
-
-`GET /health/live` and `GET /health/ready` are outside `/api/v1`. Readiness checks
-the database only: a provider outage does not make the service unready, because it
-still serves everything it has stored.
-
-### Ingestion
+An unknown match id returns `404`. Before any data arrives, a match has status `scheduled`, `score: null`, and empty commentary.
 
 ```bash
-curl -sX POST localhost:3000/api/v1/webhooks/provider-a \
+curl http://localhost:3000/matches
+curl http://localhost:3000/matches/match-1001
+curl http://localhost:3000/matches/match-1001/score
+curl http://localhost:3000/matches/match-1001/commentary
+
+curl -X POST http://localhost:3000/webhooks/provider-a \
   -H 'content-type: application/json' \
-  -d '{
-    "provider": "provider-a",
-    "deliveryId": "d-1042",
-    "occurredAt": "2026-10-22T14:03:11.000Z",
-    "providerMatchId": "a-match-1001",
-    "snapshot": {
-      "sequence": 42, "revision": 1, "status": "live",
-      "innings": 1, "runs": 98, "wickets": 2, "overs": "12.4"
-    },
-    "commentary": {
-      "ballId": "inn1-12.4", "sequence": 42, "revision": 1,
-      "innings": 1, "over": 12, "ball": 4,
-      "text": "Full and straight, driven to long-on for four."
-    }
-  }'
+  -d '{"provider":"provider-a","deliveryId":"manual-1","occurredAt":"2026-10-22T14:03:11.000Z","providerMatchId":"a-match-1001","snapshot":{"sequence":42,"revision":1,"status":"live","innings":1,"runs":98,"wickets":2,"overs":"12.4"}}'
 ```
 
-Either `snapshot` or `commentary` may be omitted, but not both.
+[docs/api.http](docs/api.http) has the same requests for the VS Code REST Client extension.
 
-**What the webhook response means.** `200` means the message is durably stored and
-must not be resent: the data and the delivery-id record were committed in one
-transaction. The body reports what happened — `status` is `processed` or
-`duplicate`, and `score` is `applied` (stored) or `stale` (an older or equal
-version, correctly ignored). A `4xx` means the message is malformed or the match id
-is unknown; resending it unchanged will not help. On `5xx`, a timeout, or no
-response at all, the provider should resend with the **same** `deliveryId` — if the
-process died after committing but before replying, the retry is recognised as a
-duplicate and changes nothing. See [DESIGN.md](DESIGN.md#failure-recovery) for the
-crash window in detail.
+### Webhook responses
 
----
+| Status                      | Meaning                                                   | What the provider should do        |
+| --------------------------- | --------------------------------------------------------- | ---------------------------------- |
+| 200                         | `"processed"`: stored now. `"duplicate"`: already stored. | Nothing. Don't resend.             |
+| 400                         | Payload is invalid                                        | Don't retry the same body          |
+| 404                         | Unknown `providerMatchId`                                 | Don't retry                        |
+| 5xx / timeout / no response | We may or may not have stored it                          | Retry with the **same** deliveryId |
 
-## Project structure
+A retry with the same `deliveryId` is always safe: it is either processed for the first time or answered `"duplicate"`. See [DESIGN.md](DESIGN.md#idempotency) for the crash case.
+
+## Tests
+
+The tests use a separate database, `aggregator_test`, which `npm run db:up` creates.
+
+```bash
+npm run db:up
+npm test
+```
+
+| Required case                                  | Test                                                                  |
+| ---------------------------------------------- | --------------------------------------------------------------------- |
+| Ordered ingestion                              | `test/push.test.ts` › stores ordered events                           |
+| Duplicate push delivery                        | `test/push.test.ts` › ignores a repeated deliveryId                   |
+| Older snapshot after newer, late ball in order | `test/push.test.ts` › keeps the newer score when an older snapshot... |
+| Commentary correction                          | `test/push.test.ts` › replaces commentary on a higher revision...     |
+| Repeated identical polls                       | `test/poll.test.ts` › does not duplicate anything when...             |
+| Stale poll                                     | `test/poll.test.ts` › ignores a stale response...                     |
+| Provider error keeps last good state           | `test/poll.test.ts` › keeps the last good state when the provider...  |
+| Restart against the same database              | `test/api.test.ts` › restart                                          |
+
+Also covered: the full worked example step by step, score correction `(4,2)`, concurrent duplicate deliveries, concurrent snapshots and corrections, provider precedence, and validation errors.
+
+Other commands:
+
+```bash
+npm run typecheck     # TypeScript, no output files
+npm run build         # compile to dist/
+npm start             # run the compiled build
+npm run db:down       # stop MySQL (add -- -v to also delete its data)
+```
+
+## Configuration
+
+All settings come from environment variables or a `.env` file. Every one has a default, listed in [.env.example](.env.example).
+
+## Without Docker
+
+With a local MySQL 8, create the databases and user once:
+
+```sql
+CREATE DATABASE aggregator;
+CREATE DATABASE aggregator_test;
+CREATE USER 'aggregator'@'%' IDENTIFIED BY 'aggregator';
+GRANT ALL PRIVILEGES ON aggregator.* TO 'aggregator'@'%';
+GRANT ALL PRIVILEGES ON aggregator_test.* TO 'aggregator'@'%';
+```
+
+Then skip `npm run db:up`, and set `DB_HOST` / `DB_PORT` in `.env` if they differ from `127.0.0.1:3306`.
+
+## Project layout
 
 ```
 src/
-  domain/         Internal model and the commentary-batch rule
-  schemas/        Zod schemas: provider payloads in, API responses out
-  db/             Pool, transactions, migrations, seed
-  repositories/   SQL: the conditional upserts and the read queries
-  services/       IngestionService — the single write path
-  providers/      Provider B poller and its HTTP client
-  http/           Fastify routes, error handling, cursors
+  index.ts             starts the server and the poller, handles shutdown
+  app.ts               Express app: routes and error handling
+  config.ts            environment variables
+  db.ts                MySQL pool, tables, seed data, transaction helper
+  types.ts             internal model shared by both providers
+  validation.ts        Zod schemas for provider payloads
+  poller.ts            polls provider B
+  routes/
+    webhooks.ts        POST /webhooks/provider-a
+    matches.ts         GET /matches...
+  services/
+    ingest.ts          the write path: version rules and duplicate check
+    matches.ts         the read queries
 mocks/
-  provider-a/     Push generator: scripted scenarios + a retrying sender
-  provider-b/     Poll provider: a fixed frame timeline with control endpoints
+  provider-a/          scenarios + script that POSTs them
+  provider-b/          express server with a fixed timeline
 test/
-  unit/           Pure logic; no I/O
-  integration/    Ingestion rules against a real database
-  e2e/            The HTTP API and both mocks end to end
 ```
-
-### How a message becomes a response
-
-1. **Validate.** The payload is parsed by a Zod schema; anything malformed is a
-   `400` and never reaches the database.
-2. **Resolve.** The provider's match id is mapped to the client-facing match id.
-3. **Claim** (push only). The `(provider, deliveryId)` row is inserted. If it was
-   already there, the message is a duplicate and nothing else runs.
-4. **Apply.** Conditional upserts store the snapshot only if its
-   `(sequence, revision)` is strictly newer, and each ball only if its revision is
-   higher. All of it commits in one transaction.
-5. **Read.** The API serves the stored rows of the configured primary provider,
-   ordered by commentary sequence.
-
----
-
-## Known limitations
-
-- **One primary provider, chosen by configuration.** There is no automatic failover:
-  during a Provider A outage, clients keep seeing the last good Provider A state.
-  The alternative is discussed in [DESIGN.md](DESIGN.md#provider-precedence).
-- **Polling is single-instance.** Two aggregator instances would both poll and both
-  write. The writes stay correct — the version rules make them idempotent — but the
-  work is duplicated. Leader election or a queue is the fix.
-- **No authentication.** The webhook accepts any well-formed payload. In production
-  it would verify a provider signature.
-- **No cache layer.** Every read goes to PostgreSQL; see
-  [DESIGN.md](DESIGN.md#caching) for when that stops being enough.
-- **One sport, one match shape.** Scores are stored as the provider states them;
-  nothing is derived from commentary.
-
-## Roadmap
-
-1. Verify webhook signatures and add per-provider rate limits.
-2. Leader election for the poller, so several instances can run safely.
-3. A short-lived read cache invalidated on write, once read traffic warrants it.
-4. Automatic failover between providers, with the staleness rule in DESIGN.md.
-5. Metrics and tracing: ingestion lag, stale-snapshot rate, poll failure rate.
-
-## License
-
-MIT — see [LICENSE](LICENSE).

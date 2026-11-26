@@ -1,87 +1,38 @@
-import { randomUUID } from 'node:crypto';
-import helmet from '@fastify/helmet';
-import rateLimit from '@fastify/rate-limit';
-import swagger from '@fastify/swagger';
-import swaggerUi from '@fastify/swagger-ui';
-import Fastify, { type FastifyServerOptions } from 'fastify';
-import {
-  jsonSchemaTransform,
-  serializerCompiler,
-  validatorCompiler,
-  type ZodTypeProvider,
-} from 'fastify-type-provider-zod';
-import type pg from 'pg';
-import { registerErrorHandling } from './http/errors.js';
-import { healthRoutes } from './http/routes/health.js';
-import { matchRoutes, type MatchRoutesOptions } from './http/routes/matches.js';
-import { webhookRoutes } from './http/routes/webhooks.js';
-import { MatchRepository } from './repositories/match-repository.js';
-import { IngestionService } from './services/ingestion-service.js';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { HttpError } from './errors';
+import matchesRouter from './routes/matches';
+import webhooksRouter from './routes/webhooks';
 
-export interface AppOptions {
-  pool: pg.Pool;
-  logger?: FastifyServerOptions['logger'];
-  docsEnabled?: boolean;
-  rateLimitPerMinute?: number;
-  pollerHealth?: MatchRoutesOptions['pollerHealth'];
-}
+export function createApp() {
+  const app = express();
+  app.use(express.json({ limit: '100kb' }));
 
-/** Composition root of the HTTP layer. The caller owns the pool. */
-export async function buildApp({
-  pool,
-  logger = false,
-  docsEnabled = true,
-  rateLimitPerMinute = 600,
-  pollerHealth = () => null,
-}: AppOptions) {
-  const app = Fastify({
-    logger,
-    genReqId: () => randomUUID(),
-  }).withTypeProvider<ZodTypeProvider>();
-
-  app.setValidatorCompiler(validatorCompiler);
-  app.setSerializerCompiler(serializerCompiler);
-  registerErrorHandling(app);
-
-  app.addHook('onRequest', async (request, reply) => {
-    reply.header('x-request-id', request.id);
+  app.get('/health', (_req, res) => {
+    res.json({ status: 'ok' });
   });
 
-  await app.register(helmet, {
-    // The service is run over plain HTTP locally; TLS belongs to the proxy in front.
-    contentSecurityPolicy: { directives: { upgradeInsecureRequests: null } },
+  app.use('/webhooks', webhooksRouter);
+  app.use('/matches', matchesRouter);
+
+  app.use((_req, res) => {
+    res.status(404).json({ error: 'Route not found' });
   });
 
-  if (docsEnabled) {
-    await app.register(swagger, {
-      openapi: {
-        info: {
-          title: 'Live Match Aggregator API',
-          description: 'One consistent view of a cricket match fed by push and poll providers.',
-          version: '1.0.0',
-        },
-      },
-      transform: jsonSchemaTransform,
-    });
-    await app.register(swaggerUi, { routePrefix: '/docs' });
-  }
-
-  await app.register(healthRoutes, { pool });
-
-  await app.register(webhookRoutes, {
-    prefix: '/api/v1',
-    ingestion: new IngestionService(pool),
+  // Express 5 sends errors thrown in async handlers here automatically.
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof HttpError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    // Errors from express.json(), e.g. a body that isn't valid JSON (400) or is too big (413).
+    const status = (err as { status?: number }).status;
+    if (status && status >= 400 && status < 500) {
+      res.status(status).json({ error: (err as Error).message });
+      return;
+    }
+    console.error('[app] unexpected error:', err);
+    res.status(500).json({ error: 'Internal server error' });
   });
-
-  // Rate limiting protects the public reads only. Throttling provider pushes
-  // would delay live data, so the webhook sits outside this scope.
-  await app.register(
-    async (reads) => {
-      await reads.register(rateLimit, { max: rateLimitPerMinute, timeWindow: '1 minute' });
-      await reads.register(matchRoutes, { matches: new MatchRepository(pool), pollerHealth });
-    },
-    { prefix: '/api/v1' },
-  );
 
   return app;
 }

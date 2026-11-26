@@ -1,0 +1,3 @@
+# Check out text files with LF on every platform. Prettier enforces LF, and
+# without this a Windows clone (core.autocrlf=true) fails `npm run verify`.
+* text=auto eol=lf

@@ -2,19 +2,14 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
-    globals: false,
-    include: ['test/**/*.test.ts'],
-    // Each file gets its own database, but they share one Postgres server.
+    // All test files share one test database, so run them one after another.
     fileParallelism: false,
-    testTimeout: 30_000,
-    hookTimeout: 60_000,
-    setupFiles: ['test/helpers/setup.ts'],
-    coverage: {
-      provider: 'v8',
-      include: ['src/**/*.ts'],
-      exclude: ['src/main.ts'],
-      reporter: ['text-summary', 'lcov'],
-      thresholds: { lines: 80, functions: 80, branches: 80, statements: 80 },
+    testTimeout: 20000,
+    // Hide the app's console logs unless a test fails.
+    silent: 'passed-only',
+    env: {
+      DB_NAME: process.env.TEST_DB_NAME || 'aggregator_test',
+      PRIMARY_PROVIDER: 'provider-a',
     },
   },
 });

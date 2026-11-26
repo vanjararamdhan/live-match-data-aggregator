@@ -1,290 +1,136 @@
 # Design
 
-How the aggregator stores live match data correctly when providers retry, delay,
-repeat, reorder and correct their deliveries — and where its limits are.
+## Overview
 
-## The problem in one line
+```
+Provider A ── POST /webhooks/provider-a ──┐
+                                          ├──> services/ingest.ts ──> MySQL ──> services/matches.ts ──> GET /matches/...
+Provider B <── poller.ts (every 2s) ──────┘     (only writer)                   (only reader)
+```
 
-Arrival time tells you nothing. A message that arrives later may describe an
-earlier moment, so the only safe ordering is the version each provider puts on its
-own data.
-
-Two rules follow, and everything else is built around them:
-
-- **A score snapshot** is applied only when its `(sequence, revision)` is strictly
-  greater than the stored tuple **for the same provider**.
-- **A commentary item** replaces the stored ball only when its `revision` is
-  greater, keyed by `ballId`.
-
-Both are evaluated inside the database, as a condition on the write itself, rather
-than in application code. A read-then-write in Node would be a race: two messages
-could both read the old row and both decide to write.
+Both providers' payloads are validated (`validation.ts`) and converted into one internal shape, `ProviderUpdate` (`types.ts`): an optional snapshot plus a list of balls. Everything after that point is shared. The version rules live in one file, `services/ingest.ts`.
 
 ## Database choice
 
-**PostgreSQL.** The correctness rules are conditional updates on a single row, and
-`INSERT ... ON CONFLICT DO UPDATE ... WHERE` performs exactly that atomically: it
-takes a row lock, re-reads the committed version, and applies the write only if the
-condition still holds. The score and the delivery-id record must also commit
-together or not at all, which needs a real transaction.
+**MySQL 8.** The assignment doesn't name a database. What this problem needs is:
 
-Neither requirement is exotic — MySQL or SQLite could serve this assignment, and
-FanCode's own stack uses MySQL and Cassandra. PostgreSQL was chosen for the precise
-`ON CONFLICT ... WHERE` form, native tuple comparison (`(a, b) > (c, d)`), and
-`unnest` for writing a batch of balls in one statement.
+- transactions, so the delivery record and the data are saved together,
+- row locks, so two updates for the same match can't overwrite each other,
+- durable storage that survives a restart.
 
-No ORM. The whole data layer is about five SQL statements, and the conditional
-upserts are the heart of the design: writing them directly keeps them readable and
-avoids an abstraction that would hide exactly what matters.
+Any relational database does that. MySQL with InnoDB covers all three and is what I'd expect most teams to already run. A document store or Redis would make the "compare then write" rule harder to get right, not easier.
+
+No ORM: the important logic is a handful of SQL statements, and I want them visible.
 
 ## Data model
 
-Five tables, in `src/db/migrations.ts`:
+| Table              | Key                             | Holds                                                    |
+| ------------------ | ------------------------------- | -------------------------------------------------------- |
+| `matches`          | `id`                            | Our match id, name, and its primary provider             |
+| `provider_matches` | `(provider, provider_match_id)` | `a-match-1001` / `b-match-1001` → `match-1001`           |
+| `scores`           | `(match_id, provider)`          | Latest snapshot per provider, with its sequence/revision |
+| `commentary`       | `(match_id, provider, ball_id)` | Latest revision of each ball, per provider               |
+| `deliveries`       | `(provider, delivery_id)`       | Every push deliveryId already processed                  |
 
-| Table                 | Holds                                       | Key                             |
-| --------------------- | ------------------------------------------- | ------------------------------- |
-| `matches`             | Client-facing match, name, primary provider | `id`                            |
-| `provider_matches`    | Each provider's id for that match           | `(provider, provider_match_id)` |
-| `provider_scores`     | Newest snapshot **per match per provider**  | `(match_id, provider)`          |
-| `provider_commentary` | Newest revision **per logical ball**        | `(match_id, provider, ball_id)` |
-| `push_deliveries`     | Processed `deliveryId`s                     | `(provider, delivery_id)`       |
+Notes:
 
-Four properties come straight from the key design:
+- `provider` is part of every key. Provider A's sequence 42 and provider B's sequence 15 sit in different rows and are never compared.
+- Only the latest snapshot and the latest revision of each ball are kept. That's all the read API needs. Correction history isn't stored (see [Limits](#limits)).
+- `overs` is a `VARCHAR`, stored and returned exactly as sent. `over`/`ball` are stored as given and never checked against it.
+- The match and the id mapping are seeded from config on every start (`setupDatabase()` in `db.ts`).
 
-- **Per-provider rows.** `provider_scores` is keyed by provider, so Provider A's
-  sequence 42 and Provider B's sequence 15 can never be compared. The schema makes
-  the mistake unexpressible rather than relying on a code review to catch it.
-- **One row per ball.** `ballId` is in the primary key, so a correction updates in
-  place. Duplicate commentary cannot accumulate even if a provider resends its full
-  list on every poll — which Provider B does.
-- **Current state, not an event log.** Reads need the current value, and the version
-  rules make history unnecessary for correctness. An append-only log would be the
-  better choice if corrections had to be auditable; see
-  [What I would change](#what-i-would-change-for-hundreds-of-matches).
-- **Opaque provider values.** `overs` is stored as the provider's string (`"12.4"`),
-  and `over` / `ball` are descriptive integers with no constraint tying them to it.
-  Nothing is computed from commentary.
+## The two rules
 
-`ball_id` uses the `C` collation so ordering is byte-wise and identical in
-PostgreSQL and in Node — the application sorts a batch before writing it, and that
-order must match the database's.
+In `services/ingest.ts`:
 
-## Idempotency
+1. **Snapshot:** save it only if `(sequence, revision)` is strictly newer than the stored one for the same provider. `isNewer()` compares sequence first, then revision. `(4,1)` after `(4,1)` is ignored; `(4,2)` is a correction and is applied.
+2. **Ball:** insert it if we don't have that `ballId`. Replace it only if its `revision` is higher than the stored one. Equal or lower is ignored.
 
-**Push** is deduplicated by `(provider, deliveryId)`. The claim and the data commit
-in one transaction, so there is no window where a message counts as processed but
-its data is missing.
-
-A concurrent retry is handled by the database, not by a check-then-act in Node: two
-transactions inserting the same key block on each other, and the loser sees the
-conflict. Exactly one caller is told `processed`; the others get `duplicate`.
-
-A reused `deliveryId` carrying _different_ content is rejected and logged as a
-warning. A delivery id identifies a message; if a provider reuses one for new data,
-that is a provider bug, and silently applying it would make the system's behaviour
-depend on arrival order.
-
-**Poll** needs no ledger. A poll response has no message id, and polling the same
-body twice is normal operation — the version rules alone make it a no-op. This is
-the main difference between the two paths, and the reason `ingestPoll` is a separate
-method rather than a push with a synthesised id.
+`occurredAt` and `asOf` are stored and returned, but never used to decide which data wins. A stale response can carry a recent timestamp (mock B step 3 does exactly that).
 
 ## Concurrency
 
-Correctness does not depend on running a single process:
+Every write runs in a transaction that starts by locking the match row:
 
-- Each conditional upsert is atomic. Whatever order concurrent writes land in, the
-  stored row ends up as the newest version. A test fires nine snapshots
-  concurrently in shuffled order and asserts the highest wins; another races four
-  revisions of one ball.
-- Writers lock rows in a fixed order — score first, then commentary sorted by
-  `ballId` — so two batches touching the same balls cannot deadlock.
-- A batch is reduced to one entry per ball before writing (`latestPerBall`), because
-  a single `INSERT ... ON CONFLICT` cannot update the same row twice.
-- `READ COMMITTED` is sufficient. `ON CONFLICT DO UPDATE` re-reads the newest
-  committed row under lock, so the comparison is never made against a stale value.
-  `SERIALIZABLE` would add retry handling for no gain here.
+```sql
+SELECT id FROM matches WHERE id = ? FOR UPDATE
+```
 
-What _is_ single-instance is the **poller** (see [Limits](#limits)).
+So all writes for one match, whether push or poll, run one at a time. Inside that lock the code reads the stored version, compares it in TypeScript, and writes. Normally read-then-write is a race, but here nothing else can write that match until we commit.
 
-## Push path versus poll path
+One MySQL detail matters here. The default isolation level, `REPEATABLE READ`, can take the read snapshot _before_ the lock is granted. A transaction that waited for the lock would then read the score as it was before the previous writer committed, and could overwrite a newer score. `withTransaction()` sets `READ COMMITTED`, so every read after the lock sees the latest committed data. Tests in `push.test.ts` fire 10 concurrent requests (same deliveryId; snapshots in shuffled order; racing corrections) and check the result.
 
-|                     | Push (Provider A)            | Poll (Provider B)                |
-| ------------------- | ---------------------------- | -------------------------------- |
-| Trigger             | Provider calls us            | We call the provider on a timer  |
-| Deduplication       | `deliveryId` ledger          | Version rules only               |
-| Failure shows up as | A retry from the provider    | A failed request on our side     |
-| Back pressure       | The provider's retry policy  | Our interval and backoff         |
-| Shape               | One snapshot and/or one ball | Full snapshot and full ball list |
+Why one lock per match instead of something finer: it's the simplest rule that is obviously correct, and with one match the extra waiting doesn't matter. Each transaction takes only that one lock first, so there's no lock ordering to get wrong and no deadlocks. With many matches, writes to different matches still run in parallel.
 
-Both converge on one internal `ProviderUpdate` and one `IngestionService`, so the
-version rules exist in exactly one place. Only the arrival mechanics differ.
+## Idempotency
 
-Polling fetches score and commentary independently and ingests each on its own, so
-a failing commentary endpoint does not block a score update. Cycles never overlap:
-the next request is scheduled after the previous one finishes, so a slow provider
-cannot pile up requests. Repeated failures back off exponentially from the interval
-to a 30 second ceiling, and recovery resets it.
+**Push:** `deliveries` has a row for every deliveryId we have processed. Inside the match lock we check for the id. If it's there, we answer `"duplicate"` and change nothing. If not, we insert it **in the same transaction** as the score and commentary writes.
+
+**Poll:** there is no message id. A repeated poll response is harmless because of the version rules: an unchanged snapshot isn't newer, and an unchanged ball doesn't have a higher revision. An identical poll does zero writes.
+
+A correction is a new deliveryId, so the deliveryId check doesn't block it; the revision rule decides.
+
+## Push path vs poll path
+
+|               | Push (A)                         | Poll (B)                                 |
+| ------------- | -------------------------------- | ---------------------------------------- |
+| Who starts it | The provider calls us            | We call the provider on a timer          |
+| Duplicates    | deliveryId table + version rules | Version rules only                       |
+| Payload       | One snapshot and/or one ball     | Full snapshot, full ball list every time |
+| When it fails | The provider retries             | We log it and try again next interval    |
+
+Both end in the same `applyUpdate()` function.
+
+The poller fetches score and commentary separately, so if one endpoint fails, the other still updates. The next poll is scheduled only after the current one finishes, so a slow provider can't pile up requests.
 
 ## Provider precedence
 
-**A configured primary provider** (`PRIMARY_PROVIDER`, default `provider-a`). Both
-providers' data is stored in full; reads serve the primary's rows. The rule lives in
-one SQL join (`src/repositories/match-repository.ts`), so there is no path by which
-a read could mix the two.
+**A configured primary provider** per match (`PRIMARY_PROVIDER`, default `provider-a`). Both providers' data is always stored. The read queries join only the primary provider's rows (`services/matches.ts`), so the API never mixes a score from one provider with commentary from the other.
 
-It is deterministic, explainable to anyone looking at a wrong score, and it never
-compares sequence numbers across providers — which would be meaningless, since each
-numbers independently.
+I didn't use "most recent wins". Sequence numbers can't be compared across providers, and provider clocks aren't reliable. The score could jump back and forth between providers as their delays change.
 
-The alternative — "newest wins" by timestamp — was rejected. Provider clocks are not
-comparable, and it would make the displayed score flip between providers as their
-lag varies. A fan watching the screen would see runs go backwards.
-
-`GET /matches/:id/providers` exposes both providers' stored state, which is how a
-disagreement gets diagnosed.
-
-**Failover is deliberately not implemented.** During a primary outage the API keeps
-serving the last good primary state, which is correct but increasingly stale. The
-implementation I would add: switch to the secondary when the primary has had no
-successful update for N seconds, latch the switch for a cooldown so it cannot
-oscillate, keep serving the secondary until the primary is ahead again, and expose
-which provider is being served — clients need to know they are on a fallback. The
-hard part is not the switch but the hand-back: the two providers' sequence spaces
-are unrelated, so "ahead" has to be defined in terms of each provider's own
-progress, not a comparison between them.
+If the primary provider goes down, the API keeps serving its last good data. **Automatic failover is not implemented.** How I'd do it: if the primary has had no successful update for N seconds, serve the secondary; stay switched for a cooldown period so it doesn't flap; switch back once the primary is updating again; and show clients which provider they're seeing (the `/score` response already has a `provider` field).
 
 ## Failure recovery
 
-**Our process crashes.** The transaction is the recovery boundary. A crash mid-write
-rolls back; the provider's retry is applied as if the first attempt never happened.
+**Webhook contract.** `200` means the event is stored (`processed`) or was stored before (`duplicate`): don't resend. `400`/`404` mean the request is wrong: don't retry. A `5xx`, a timeout, or no response means we might or might not have it: retry with the **same deliveryId**.
 
-The one genuinely ambiguous window is a crash _after_ commit but _before_ the `200`
-reaches the provider. The provider sees a timeout and resends. The ledger row is
-already committed, so the retry is recognised as a duplicate and nothing changes.
-This is why the ledger and the data must share a transaction: if the ledger were
-written separately, that window would either double-apply or lose the message.
+**Crash during a push.** Before commit: the transaction rolls back, nothing is saved, and the provider's retry is processed normally. After commit but before the `200` reaches the provider: the provider sees a timeout and retries; the deliveryId is already committed, so the retry gets `"duplicate"` and nothing changes. This only works because the deliveryId row and the data commit together. If they were written separately, a crash between them would either lose the event or apply it twice.
 
-Hence the documented contract: **`200` means stored, do not resend. Anything else —
-including no answer — means resend with the same `deliveryId`.**
+**Provider B errors.** A 503, a timeout, a refused connection, invalid JSON, or a response for the wrong match: the poller logs a warning, writes nothing, and tries again on the next interval. Clients keep getting the last good data.
 
-**A provider fails.** A failed poll changes nothing in storage; stored data is still
-served, and the failure is visible in `/providers` and in the logs. A 503, a
-timeout, a connection refusal and a response for the wrong match are all handled the
-same way: ignore and retry later. This is covered by tests.
+**Database down.** Writes fail with `500`, and provider A retries. Reads fail with `500` until it's back.
 
-**The database is unavailable.** Reads and the webhook answer `503` with
-`Retry-After`, which tells the provider to resend rather than drop the message.
-At startup the service retries transient database errors for about 15 seconds, so
-`docker compose up` works regardless of which container becomes ready first.
-
-**Restart.** All state is in PostgreSQL; nothing that matters lives in memory. After
-a restart the service serves the same score, status and commentary, and the ledger
-still recognises earlier delivery ids. Migrations run on every start under an
-advisory lock, so concurrent starts cannot apply them twice. The only in-memory
-state is poller health, which describes this process, not the match.
+**Restart.** Everything is in MySQL. On start, `setupDatabase()` creates tables only if missing and upserts the seed match. The score, status, commentary, and the list of processed deliveryIds all survive. `SIGINT`/`SIGTERM` stop the poller (waiting for an in-progress write), stop accepting requests, then close the pool.
 
 ## Caching
 
-**There is no cache, on purpose.** At one match and a local Postgres, a cache would
-add staleness and an invalidation bug for no measurable gain, and a stale live score
-is worse than a slow one.
+None. With one match, every read is one indexed query by primary key (score) or by `(match_id, provider, sequence)` (commentary). A cache would add an invalidation problem without a measurable benefit. For heavy traffic see below.
 
-What is in place instead: `Cache-Control: no-cache` on reads, so clients and any
-proxy revalidate rather than serve a stale score from their own cache. The read
-queries are single-row primary-key lookups, and commentary is covered by an index
-on `(match_id, provider, sequence, ball_id)` that serves the query from the index
-order with no sort.
+## First bottleneck
 
-When reads outgrow the database, the order I would add caching:
+The **commentary poll**. Provider B returns the full ball list every time, and each poll loads all stored revisions for that match to compare. That's fine for one T20 innings (~120 balls) but grows with the match and with the number of matches. Next is the read side: every request is a database query.
 
-1. A **1–2 second TTL** on the score response, in Redis. Fans tolerate a second;
-   the hit rate at fan-out scale is enormous. This alone absorbs most read traffic.
-2. **Write-through invalidation** on the match key, so a correction is visible
-   immediately rather than at TTL expiry.
-3. **Commentary pages keyed by cursor.** Old pages never change, so they cache
-   almost indefinitely; only the newest page needs a short TTL.
+## Hundreds of live matches and heavy reads
 
-The thing to avoid is caching at the HTTP edge with a TTL long enough to outlive a
-correction — a cached wrong score that cannot be invalidated is the failure mode
-that actually hurts.
-
-## The first bottleneck
-
-**Write contention on a single match row.** Every snapshot for a match updates the
-same row in `provider_scores`, so all of that match's writes serialise on one row
-lock. During a tense final over, with both providers pushing hard, this is where
-latency appears first — and it is per match, so it does not improve by adding CPU.
-
-It is not a problem at the scale this assignment specifies: one match, a handful of
-updates per second, each holding the lock for well under a millisecond.
-
-The signal to watch is lock wait time on `provider_scores`, not CPU or connections.
-The first fix is to serialise each match's ingestion through a queue partitioned by
-match id, so the database sees one writer per match and the lock is never contested.
-That also removes duplicate work between instances.
-
-The second bottleneck, further out, is read fan-out — but that is cache-shaped work,
-not database work.
-
-## What I would change for hundreds of matches
-
-For hundreds of concurrent matches and heavy read traffic, the shape changes in four
-places:
-
-1. **Separate ingestion from serving.** Webhooks write to a partitioned log (Kafka,
-   partitioned by match id) and return immediately; consumers apply the version
-   rules. Per-partition ordering means one consumer per match, so the row lock is
-   never contested, and a slow database stops rejecting provider deliveries.
-2. **Distribute polling.** Leader election or a partitioned work assignment, so each
-   match is polled by exactly one instance. Today every instance would poll every
-   match: correct, but N times the work and N times the provider's rate limit.
-3. **Cache the read path**, in the order above. Reads scale horizontally once they
-   are not hitting Postgres per request; a live match is a read-heavy workload with
-   a tiny working set, which is the ideal case for caching.
-4. **Partition storage by match**, and move commentary to an append-friendly store
-   once it is the volume driver. Commentary is written once, corrected rarely and
-   read constantly — one partition per match keeps each one small.
-
-What I would **not** change: the version rules. They are the correctness core, they
-are already per-provider and per-ball, and they hold identically whether one process
-or fifty are writing.
+- **Reads:** cache each match's score and commentary response (Redis, or an in-process cache with a short TTL) and refresh it when a write changes that match. Put a CDN in front with a 1–2 second `max-age`. For live clients, push updates (SSE/WebSockets) instead of having thousands poll us. Use MySQL read replicas.
+- **Commentary polling:** use the provider's cursor (or ask for one) and fetch only new balls.
+- **Polling many matches:** one timer per match doesn't scale. Use a small worker pool fed by a schedule table, with each match claimed by one worker (`SELECT ... FOR UPDATE SKIP LOCKED` or a lease), so multiple instances don't poll the same match.
+- **Webhook load:** acknowledge fast by writing the raw event to a queue (or an inbox table), then apply it in workers. The per-match lock already makes that safe.
+- **Housekeeping:** expire old rows in `deliveries`, and partition or archive finished matches.
 
 ## Limits
 
-Stated plainly, because a reviewer should not have to find these by reading the
-code:
-
-- **The poller assumes one instance.** Several would each poll and each write. The
-  stored result stays correct, but the work and the provider load multiply.
-  Ingestion itself does not assume a single process.
-- **No automatic failover.** Described above, deliberately unimplemented.
-- **No authentication on the webhook.** In production it would verify a provider
-  signature over the raw body before parsing.
-- **Long correction chains are untested at length.** A ball corrected hundreds of
-  times works by the same rule, but only the two- and three-revision cases are
-  exercised.
-- **A wiped database loses everything.** Durability relies on PostgreSQL; there is
-  no replay from the providers.
-- **Fan-out to subscribers is out of scope.** There is no WebSocket or SSE layer;
-  clients poll the read API.
+- **Single process.** Correctness does not depend on it, since the locking is in the database, so two aggregators would still store the right data. But each would run its own poller and poll provider B twice.
+- **No correction history.** Only the latest revision of each ball and the latest snapshot are kept.
+- **Same deliveryId with a different body** is treated as a duplicate and ignored. A provider shouldn't do this; I'd log it if I stored a payload hash.
+- **No backoff.** The poller retries at a fixed interval. A real provider integration should back off on repeated failures.
+- **`deliveries` grows forever.** Fine for one match, needs expiry in production.
 
 ## Assumptions
 
-1. **`occurredAt` and `asOf` never decide a winner.** They are stored and returned
-   as information. A stale response can carry a recent timestamp, so trusting it
-   would be a bug — there is a test for exactly this.
-2. **A missing commentary sequence is normal.** Gaps are expected and are not
-   waited for: the score is served immediately, and a late ball is inserted in
-   sequence order when it arrives.
-3. **`sequence` is per provider per match**, and comparable only within that pair.
-4. **Status comes from the snapshot.** A match with no snapshot yet is reported as
-   `scheduled` with null score fields.
-5. **A provider never lowers a revision meaningfully.** An equal or lower revision
-   is treated as a repeat and ignored, as the brief specifies.
-6. **One client-facing match maps to at most one match per provider**, enforced by a
-   unique constraint.
-7. **Provider payloads are bounded.** Validation caps string lengths and list sizes,
-   and the poller caps response size, so a malformed provider cannot exhaust memory.
-8. **Clients are trusted.** Reads are rate-limited as a safety net; the webhook is
-   not, because throttling a provider would delay live data.
+1. Sequence and revision are only compared within one provider and one match.
+2. A missing commentary sequence is normal. The score is served immediately; a late ball is inserted in its sequence position when it arrives.
+3. A correction keeps the ball's `ballId` and its original `sequence`. If a provider sent a correction with a new sequence, the ball would move to that position.
+4. A match with no snapshot from the primary provider is shown as `scheduled`, with null score fields.
+5. `deliveryId` is unique per provider (not just per match).
